@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check compiler
+        shell: pwsh
+        run: g++ --version
+
+      - name: Build FMSPC
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Run converter tests
+        shell: pwsh
+        run: python .\tests\test_converter.py -v
