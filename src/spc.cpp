@@ -63,32 +63,38 @@ void metadata(Song& song, const Bytes& b, const Options& opt) {
         auto total=(intro+loop*times+tail)/64;
         if (total>0 && total<=3600000) length=int(total);
     }
-    if (!length) { length=120000; fade=5000; song.fallbackLength=!opt.duration; }
+    if (!length) { length=opt.defaultDuration ? opt.defaultDuration : 120000; fade=5000; song.fallbackLength=!opt.duration; }
     if (fade<0 || fade>60000) fade=0;
     song.duration=opt.duration ? opt.duration : length+fade;
     song.fade=std::min(song.duration,opt.fade>=0 ? opt.fade : opt.duration ? 0 : fade);
 }
 struct Capture {
+    std::vector<short> strike;
     unsigned starts = 0;
     uint64_t energy = 0;
     Note note;
     bool trackEnvelope = false;
+    int introSamples = 0;
     void start(const Song& song, int t, int wave, int pitch) {
         note.start=t;
         note.wave=wave;
         auto& w=song.waves[wave];
-        // Preserve instruments with a sampled attack (piano, guitar, ...).
-        // Only separate the gain if the loop begins within the first 20 ms.
         int introBytes=(w.loop-w.start)&65535;
-        int introSamples=introBytes/9*16;
-        trackEnvelope=w.looped && w.kind=="tone" && !(introBytes%9)
-            && introSamples*4096<=20*32*pitch;
+        introSamples=introBytes/9*16;
+        if (introSamples*4096<=20*32*pitch) introSamples=0;
+        trackEnvelope=w.looped && w.kind=="tone" && !(introBytes%9);
     }
     void stabilize() {
         auto& env=note.envelope;
         auto& points=note.points;
         if (env.empty()) return;
-        if (points.size()*stepMs<120) {
+        // Keep sampled attacks. Integrate the actual pitch to find the loop
+        // even on bent notes, then use the DSP gain only for the steady tail.
+        size_t first=0;
+        int remaining=introSamples*4096;
+        while (remaining>0 && first<points.size())
+            remaining-=points[first++].pitch*32*stepMs;
+        if ((points.size()-first)*stepMs<120) {
             env.clear();
             return;
         }
@@ -96,23 +102,36 @@ struct Capture {
         // Preserve total power while removing fluctuations due to beating
         // inside the BRR loop. TL changes on a sustained OPM note are steps.
         double signal=0, control=0;
-        for (size_t i=0;i<points.size();++i) {
+        for (size_t i=first;i<points.size();++i) {
             signal+=points[i].power;
             control+=env[i];
         }
         if (control<=0) {env.clear(); return;}
         double scale=signal/control;
-        for (auto& e:env) e=float(e*scale);
+        for (size_t i=0;i<first;++i) env[i]=points[i].power;
+        for (size_t i=first;i<env.size();++i) {
+            double mix=first ? std::min(1.,(i-first+1)*stepMs/24.) : 1.;
+            env[i]=float((1-mix)*points[i].power+mix*env[i]*scale);
+        }
     }
     void finish(Song& song, int ch) {
         auto& samples = note.points;
         while (!samples.empty() && samples.back().power<=0) samples.pop_back();
         if (!samples.empty()) {
             stabilize();
-            ++song.waves[note.wave].count;
+            auto& w=song.waves[note.wave];
+            ++w.count;
+            // Keep one long strike per instrument, including the loop and
+            // S-DSP interpolation. Classification is finalized after trace.
+            size_t length=std::min(strike.size(),samples.size()*32*stepMs);
+            if (length>w.cymbalAudio.size()) {
+                w.cymbalAudio.assign(strike.begin(),strike.begin()+length);
+                w.cymbalPitch=samples[samples.size()/3].pitch;
+            }
             ++song.noteCount;
             song.tracks[ch].push_back(std::move(note));
         }
+        strike.clear();
         note=Note{};
     }
 };
@@ -196,6 +215,13 @@ Song trace(const Bytes& b, const Options& opt) {
             if (!pitch) pitch=points.back().pitch;
             int pan=l>r*2.4 ? 1 : r>l*2.4 ? 2 : 3;
             points.push_back({uint16_t(pitch),uint8_t(pan),float(power)});
+            const auto& wave=song.waves[c.note.wave];
+            constexpr int limit=192*32;
+            if (opt.fitMode!=FitMode::Legacy && wave.cymbalAudio.size()<limit &&
+                c.strike.size()<limit && (wave.kind=="metal" || wave.kind=="snare" ||
+                (wave.kind=="tone" && !wave.looped && wave.periodicity<.87))) {
+                for (int j=0;j<n;++j) c.strike.push_back(v.recent[(v.cursor+j)&63]);
+            }
             if (c.trackEnvelope) {
                 auto& env=c.note.envelope;
                 // OPM supplies the release. A second, stepped gain drop just

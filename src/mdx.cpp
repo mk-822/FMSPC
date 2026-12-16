@@ -15,6 +15,7 @@ struct Event {
     std::vector<Control> values;
     int slot=-1;
     double pcmLevel=0;
+    bool sustained=false;
     int last() const { return first+int(values.size()); }
 };
 using Score=std::array<std::vector<Event>,16>;
@@ -67,31 +68,58 @@ Score arrange(const Song& song) {
                     rms*=std::clamp((song.duration-(first+.5)*tickMs)/song.fade,0.,1.);
                 event.pcmLevel=tl(std::max(1e-8,2*3950*rms/song.slotRms.at(note.slot)));
             }
+            // Smooth the wash between hits. Preserve fast attacks and let
+            // the OPM release take over at key-off without a final TL step.
+            bool metal=w.kind=="metal" && note.slot<0;
+            double ring=0;
+            double halfLife=w.patch.mainCarrier().release>=8 ? 21.:85.;
+            double ringDecay=metal ? std::exp2(-tickMs/halfLife) : 0;
             double peak=128;
             for (int k=first;k<last;++k) {
                 double age=(k-first+.5)*tickMs;
                 int j=std::min(n-1,int(age/stepMs));
                 auto& pt=note.points[j];
                 double hz=w.root*pt.pitch/4096.;
+                if (metal) hz=std::clamp(hz,90.,260.);
                 if (w.kind=="kick") hz*=1+.8*std::exp(-age/12.);
                 // The ensemble's attack settles slightly below its final pitch.
                 if (w.kind=="hit" && note.slot<0)
                     hz*=1-.02*std::max(0.,1-age/85.);
-                int pitch=std::clamp(int(std::round(64*(midi(hz)-mdxZero))),0,95*64+63);
+                // MUL=0 is half rate. Preserve the measured frequency for
+                // envelope analysis and transpose only the OPM key.
+                int pitch=std::clamp(int(std::round(64*(midi(hz)+w.patch.keyShift-mdxZero))),0,95*64+63);
                 int radius=std::clamp(int(700/hz),3,14);
                 int lo=std::max(0,j-radius), hi=std::min(n,j+radius+1);
                 double rms=std::sqrt((energy[hi]-energy[lo])/(hi-lo));
+                if (metal) {
+                    ring=std::max(rms,ring*ringDecay);
+                    rms=ring;
+                }
                 if (pt.pan!=3) rms*=1.41421356;
                 if (song.fade)
                     rms*=std::clamp((song.duration-(k+.5)*tickMs)/song.fade,0.,1.);
                 double level=tl(std::max(.00001,rms))+w.patch.trim;
                 peak=std::min(peak,level-w.patch.trim);
-                level-=envelope(w.patch.op[2],age);
+                level-=envelope(w.patch.mainCarrier(),age);
                 event.values.push_back({pitch,pt.pan,level});
             }
             // The model of the OPM attack is approximate. Avoid boosting a
             // sustained note for just one tick and then cutting it abruptly.
-            if (note.slot<0 && !note.envelope.empty()) {
+            event.sustained=note.slot<0 && w.kind=="tone" && w.looped && n*stepMs>=120;
+            if (event.sustained) {
+                // The BRR attack may start with silence. Let the OPM attack
+                // shape the first few ticks instead of correcting it twice.
+                auto& v=event.values;
+                int settle=std::clamp(int(6.4*std::exp2((20-w.patch.mainCarrier().attack)*.5)/tickMs),2,8);
+                for (int i=0;i<settle;++i) v[i].level=v[settle].level;
+                // Smooth residual changes over ~40 ms, within this note only.
+                std::vector<double> sum(v.size()+1);
+                for (int i=0;i<int(v.size());++i) sum[i+1]=sum[i]+v[i].level;
+                for (int i=0;i<int(v.size());++i) {
+                    int a=std::max(0,i-4), b=std::min(int(v.size()),i+5);
+                    v[i].level=(sum[b]-sum[a])/(b-a);
+                }
+            } else if (note.slot<0 && !note.envelope.empty()) {
                 for (int i=std::min(4,int(event.values.size())-1);i>0;--i) {
                     auto& level=event.values[i-1].level;
                     level=std::max(level,event.values[i].level-1.);
@@ -144,7 +172,7 @@ void voice(Bytes& b,const Patch& p,int id) {
     b.push_back(15);
     for (auto& op:p.op) b.push_back(uint8_t(op.dt1*16+op.mul));
     for (auto& op:p.op) b.push_back(uint8_t(op.level));
-    for (auto& op:p.op) b.push_back(uint8_t(op.attack));
+    for (auto& op:p.op) b.push_back(uint8_t(op.keyScale*64+op.attack));
     for (auto& op:p.op) b.push_back(uint8_t(op.decay));
     for (auto& op:p.op) b.push_back(uint8_t(op.dt2*64+op.sustain));
     for (auto& op:p.op) b.push_back(uint8_t(op.sl*16+op.release));
@@ -197,11 +225,30 @@ class Writer {
                 ++j;
             }
             int len=j-i;
+            int target=128+int(std::round(volume/len));
+            // Span tolerance bounds variation *inside* a span, not the
+            // difference between two adjacent means. Ramp across ties.
+            if (e.sustained && i>begin) {
+                int step=level<142 ? 1 : level<152 ? 2 : 4;
+                if (std::abs(target-level)>step) {
+                    target=std::clamp(target,level-step,level+step);
+                    // Keep as much of the span as the new level represents.
+                    // Never average pitch across ticks deferred to the next tie.
+                    int stop=j;
+                    j=i+1;
+                    pitch=x.pitch;
+                    while (j<stop && std::abs(e.values[j].level-(target-128))<=tol.level*.5) {
+                        pitch+=e.values[j].pitch;
+                        ++j;
+                    }
+                    len=j-i;
+                }
+            }
             int key=int(std::round(pitch/len));
             int note=std::min(95,(key+32)/64);
             int shift=key-note*64;
             set(0xfc,pan,x.pan);
-            set(0xfb,level,128+int(std::round(volume/len)));
+            set(0xfb,level,target);
             if (detune!=shift) {
                 detune=shift;
                 bytes.push_back(0xf3);
@@ -304,7 +351,7 @@ std::string opm(const Song& song) {
         for (int j:{0,2,1,3}) {
             auto& op=p.op[j];
             s<<name[j]<<": "<<op.attack<<' '<<op.decay<<' '<<op.sustain<<' '
-             <<op.release<<' '<<op.sl<<' '<<op.level<<" 0 "<<op.mul<<' '<<op.dt1
+             <<op.release<<' '<<op.sl<<' '<<op.level<<' '<<op.keyScale<<' '<<op.mul<<' '<<op.dt1
              <<' '<<op.dt2<<" 0\r\n";
         }
     }

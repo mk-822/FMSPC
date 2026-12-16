@@ -21,3 +21,16 @@ __pycache__/
 .DS_Store
 Thumbs.db
 .vscode/
+
+# Android build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+android/.idea/
+*.apk
+*.aab
+*.iml
+*.jks
+*.keystore

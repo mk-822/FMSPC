@@ -1,4 +1,4 @@
-param([Parameter(Mandatory = $true)][string]$Mdxmini)
+param([string]$Mdxmini = '.\third_party\mdxmini')
 $ErrorActionPreference = 'Stop'
 $src = (Resolve-Path -LiteralPath (Join-Path $Mdxmini 'src')).Path
 Push-Location (Split-Path $PSScriptRoot -Parent)

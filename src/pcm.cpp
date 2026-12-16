@@ -26,11 +26,13 @@ int pitchKey(const Note& n) {
 }
 struct Pattern {
     std::set<int> keys;
-    int hits=0, longest=0;
+    int hits=0, longest=0, highest=0, lowest=16384;
     double total=0, early=0, middle=0, late=0;
     void add(const Note& n) {
         ++hits;
         keys.insert(int(std::round(pitchKey(n)/8.)));
+        highest=std::max(highest,int(n.points[n.points.size()/3].pitch));
+        lowest=std::min(lowest,int(n.points[n.points.size()/3].pitch));
         longest=std::max(longest,int(n.points.size())*stepMs);
         for (size_t j=0;j<n.points.size();++j) {
             double e=n.points[j].power;
@@ -43,10 +45,26 @@ struct Pattern {
 };
 
 constexpr uint64_t ffvCall=0x599ac4fb8af9affdULL;
+// Spoken clips can be noisy or contain a looped last syllable. Keep the
+// ordinary FM analysis for modes that don't use their sampled audio.
+bool spokenClip(uint64_t hash) {
+    switch (hash) {
+    case 0xdcc1c61ecb586812ULL: // Goemon 2
+    case 0x8f38f8a73f48aae9ULL:
+    case 0xca5548f079d4cbd8ULL: // Jikkyou Oshaberi Parodius
+    case 0xd68e41246bb0a558ULL:
+        return true;
+    default: return false;
+    }
+}
 std::string choose(const Options& opt,const Wave& w,const Pattern& p) {
     if (opt.pcm==PcmMode::Manual) return opt.pcmSrc[w.src] ? "PCM-manual" : "FM";
     if (w.noise>=0) return "FM";
-    if (w.kind=="hit") return opt.pcm==PcmMode::Auto && !opt.noHits ? "PCM-hit" : "FM";
+    // Slightly detuned stereo echoes can straddle a semitone boundary.
+    // Preserve individual playback pitches, never merge the echo voices.
+    if (spokenClip(w.hash) && p.hits && p.highest<=p.lowest*1.04)
+        return opt.pcm==PcmMode::Auto ? "PCM-voice" : "FM";
+    if (w.kind=="hit") return opt.pcm==PcmMode::Auto && opt.pcmHits ? "PCM-hit" : "FM";
     if (w.kind=="voice") {
         // Even a known voice sample may be used as a pitched instrument.
         // Do not let it fall through to percussion selection in that case.
@@ -54,13 +72,33 @@ std::string choose(const Options& opt,const Wave& w,const Pattern& p) {
         return opt.pcm==PcmMode::Auto ? (w.hash==ffvCall?"PCM-voice":"PCM-voice?") : "FM";
     }
 
-    // The FM fallback is deliberately more permissive than automatic PCM.
-    // Keep sustained effects and melodic instruments out of the PDX.
-    if (p.longest>1100 || p.keys.size()>6 || p.early<.32*p.total) return "FM";
-    if (w.kind=="kick" || w.kind=="snare") return "PCM-"+w.kind;
+    if (!p.hits || p.longest>1100) return "FM";
+    // A sampled tom's downward pitch sweep can obscure its periodicity.
+    // Keep the strike and low resonance together even across a wider fill.
+    if (w.kind=="snare" && !w.looped && w.periodicity>.45 &&
+        w.brightness<.4 && w.onset>1.6*w.brightness && p.longest<=450 &&
+        p.early>.5*p.total && p.late<.1*p.total && p.keys.size()<=12)
+        return "PCM-tom";
+    if (p.keys.size()>8) return "FM";
+    // Gated snares can peak later than a kick. Accept those whose body
+    // still decays quickly, without routing sustained noise to PCM.
+    if (w.kind=="kick" || w.kind=="snare") {
+        if (p.early>=.32*p.total || (p.early>=.21*p.total && p.late<=.4*p.total))
+            return "PCM-"+w.kind;
+        return "FM";
+    }
     if (w.kind=="tone" && p.keys.size()==1 && p.hits>=8 &&
         w.root<160 && w.brightness<.18 && w.onset>.4 && p.early>.42*p.total)
         return "PCM-kick";
+    // Toms often have a clean, looped tail. Look for a much brighter
+    // strike, rapid decay and a low register at the actual playback pitch.
+    if (w.kind=="tone" && p.longest<=700 && p.hits>=2 &&
+        w.brightness<.20 && w.onset>=std::max(.13,2*w.brightness) &&
+        p.early>=.35*p.total && p.late<=.25*p.total) {
+        double hz=w.root*p.highest/4096.;
+        if (w.root<=160 && hz<=110) return "PCM-kick";
+        if (hz<=350) return "PCM-tom";
+    }
     return "FM";
 }
 
@@ -181,6 +219,16 @@ bool usedAsVoice(const Song& song,int id) {
     for (auto& track:song.tracks) for (auto& n:track) if (n.wave==id) p.add(n);
     return p.longest>=140 && p.longest<=1100 && p.early<.2*p.total
         && p.middle>.25*p.total && p.late>.16*p.total;
+}
+
+bool usedAsCymbal(const Song& song,int id) {
+    // A crash can have low end under the initial impact, but builds into
+    // a long wash rather than delivering most of its energy up front.
+    const auto& w=song.waves[id];
+    if (!w.looped || w.brightness<=.87) return false;
+    Pattern p;
+    for (auto& track:song.tracks) for (auto& n:track) if (n.wave==id) p.add(n);
+    return p.early<.20*p.total && p.late>.45*p.total;
 }
 
 void preparePcm(Song& song,const Bytes& b,const Options& opt) {

@@ -19,14 +19,17 @@
 namespace {
 using namespace fm;
 void usage() {
-    std::cout << R"(FMSPC 1.4  |  SNES SPC -> X68000 MDX + PDX / YM2151 OPM
+    std::cout << R"(FMSPC 1.8.2  |  SNES SPC -> X68000 MDX + PDX / YM2151 OPM
 
 使い方  FMSPC [オプション] ファイル.spc ... または フォルダ ...
   -o, --out DIR   出力先を指定（既定は実行ファイル横の output）
   --seconds N     フェードを含む総秒数を指定（既定はSPCのタグ）
   --fade N        曲末のフェードアウト秒数を指定
+  --fit MODE      auto（全ALG、スラップはYAG01も候補）、search（専用候補なし）、legacy（従来版）
   --pcm MODE      auto（既定、ドラム・掛け声・ヒット候補）、drums、off
-  --no-hits       ヒット候補の自動PCM化だけを無効化
+                  drums はキック・スネア・タム候補を自動PCM化
+  --pcm-hits      auto でオーケストラヒットも PCM 化（既定）
+  --no-hits       ヒットの自動PCM化を解除
   --pcm-add LIST  自動判定に加え、指定したサンプル番号もPCM化（例 6,9）
   --pcm-src LIST  指定したサンプル番号だけPCM化（例 35,36）
   --fm-only       全パートをFM化（--pcm off と同じ）
@@ -118,7 +121,7 @@ struct Run {
                 if (std::all_of(title.begin(),title.end(),[](unsigned char c){return c>=32 && c<127;}))
                     song.title=title;
             }
-            fit(song);
+            fit(song,opt.fitMode);
             preparePcm(song,source,opt);
             std::vector<Part> parts;
             if (!opt.bankOnly) parts=encode(song);
@@ -219,7 +222,15 @@ int execute(const Paths& args,[[maybe_unused]] bool& cancelled) {
         else if (s=="--seconds") run.opt.duration=timeArg(value().u8string(),10,3600000);
         else if (s=="--fade") run.opt.fade=timeArg(value().u8string(),0,3600000);
         else if (s=="--fm-only") {run.opt.pcm=PcmMode::Off; off=true;}
-        else if (s=="--no-hits") run.opt.noHits=true;
+        else if (s=="--pcm-hits") run.opt.pcmHits=true;
+        else if (s=="--no-hits") run.opt.pcmHits=false;
+        else if (s=="--fit") {
+            auto mode=value().u8string();
+            if (mode=="auto") run.opt.fitMode=FitMode::Auto;
+            else if (mode=="search") run.opt.fitMode=FitMode::Search;
+            else if (mode=="legacy") run.opt.fitMode=FitMode::Legacy;
+            else throw std::runtime_error("--fit expects auto, search or legacy");
+        }
         else if (s=="--pcm") {
             auto mode=value().u8string();
             if (mode=="off") {run.opt.pcm=PcmMode::Off; off=true;}

@@ -21,13 +21,19 @@ inline double tl(double gain) { return -8 * std::log2(gain); }
 
 struct Operator {
     int mul = 1, level = 0, attack = 31, decay = 0, sustain = 0;
-    int release = 12, sl = 0, dt1 = 0, dt2 = 0;
+    int release = 12, sl = 0, dt1 = 0, dt2 = 0, keyScale = 0;
 };
 struct Patch {
     // Physical YM2151 register order, M1 M2 C1 C2.
     std::array<Operator,4> op;
     int algorithm = 4, feedback = 0;
     double trim = 0; // TL correction for stacked carriers
+    int keyShift = 0; // semitones compensating for scaled operator ratios
+    bool carrier(int i) const {
+        // Register order M1 M2 C1 C2, also used by the MDX volume command.
+        return i==3 || (i==2 && algorithm>=4) || (i==1 && algorithm>=5) || algorithm==7;
+    }
+    const Operator& mainCarrier() const { return op[algorithm<4 ? 3 : 2]; }
 };
 struct HitCandidate {
     double root = 0, strength = 0;
@@ -37,9 +43,20 @@ struct Wave {
     int src = 0, start = 0, loop = 0, noise = -1;
     bool looped = false;
     double root = 0, periodicity = 0, brightness = 0, onset = 0;
+    int strikeHarmonic = 0;
+    std::vector<double> strikeSamples;
+    // Isolated S-DSP output before panning, at 32 kHz.
+    std::vector<short> cymbalAudio;
+    int cymbalPitch=0;
+    double guitarRoot = 0;
     double match = 0;
     Spectrum spectrum{};
     HitCandidate hit;
+    std::array<Spectrum,3> stages{};
+    double stageRoot=0;
+    double referenceScore=0, fitScore=0;
+    std::array<double,8> algorithmScores{};
+    int auditions=0;
     std::string kind;
     Patch patch;
     int count = 0;
@@ -76,9 +93,11 @@ struct Song {
     std::vector<double> slotRms;
 };
 enum class PcmMode { Auto, Drums, Off, Manual };
+enum class FitMode { Auto, Search, Legacy };
 struct Options {
-    int duration = 0, fade = -1;
-    bool bankOnly = false, details = false, force = false, noHits = false;
+    FitMode fitMode=FitMode::Auto;
+    int duration = 0, fade = -1, defaultDuration = 0;
+    bool bankOnly = false, details = false, force = false, pcmHits = true;
     PcmMode pcm = PcmMode::Auto;
     std::array<bool,256> pcmSrc{};
     std::array<bool,256> pcmAdd{};
@@ -89,10 +108,13 @@ struct Part {
 };
 Song trace(const Bytes&, const Options&);
 HitCandidate findHit(const std::vector<double>& samples, int first);
+double guitarFundamental(const std::vector<double>& samples, int first, const Wave& w);
 bool usedAsHit(const Song&, int id);
 bool usedAsVoice(const Song&, int id);
+bool usedAsCymbal(const Song&, int id);
 Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise);
-void fit(Song&);
+void fit(Song&, FitMode mode=FitMode::Auto);
+void searchOpm(Wave&, double hz, bool halfRate, FitMode mode);
 void preparePcm(Song&, const Bytes&, const Options&);
 std::vector<Part> encode(const Song&);
 std::string opm(const Song&);
