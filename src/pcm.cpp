@@ -231,7 +231,8 @@ bool usedAsCymbal(const Song& song,int id) {
     return p.early<.20*p.total && p.late>.45*p.total;
 }
 
-void preparePcm(Song& song,const Bytes& b,const Options& opt) {
+void preparePcm(Song& song,const Bytes& b,const Options& opt,IsolatedSamples* raw) {
+    if (raw) raw->clear();
     if (opt.bankOnly || opt.pcm==PcmMode::Off) return;
     struct Selection {
         int id;
@@ -295,6 +296,7 @@ void preparePcm(Song& song,const Bytes& b,const Options& opt) {
     capture(b,examples);
     song.pdx.resize(groupSize*8,0);
     for (auto& x:examples) writeSample(song,x);
+    if (raw) for (auto& x:examples) raw->push_back(std::move(x.audio));
     // Short ASCII names work with legacy Shift-JIS MDX readers, even for
     // Japanese input paths. Identical PDX contents may share a bank.
     uint32_t hash=2166136261u;

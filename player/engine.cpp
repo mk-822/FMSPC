@@ -530,6 +530,21 @@ std::wstring PlayerEngine::getLoopModeLabel() const {
     }
 }
 
+bool PlayerEngine::toggleOpna() {
+    std::lock_guard<std::mutex> lk(stateMtx_);
+    std::lock_guard<std::mutex> vlk(visMtx_);
+    preferOpna_ = !preferOpna_;
+    vis_.opna = preferOpna_;
+    // Hand off at the same playhead through the normal audio-thread
+    // seek path. Native MDX playback stays on its original driver.
+    if (loaded_.opna && (status_ == PlayStatus::Playing || status_ == PlayStatus::Paused)) {
+        if (!seekRequested_) seekTargetMs_ = vis_.elapsedMs;
+        seekRequested_ = true;
+        cv_.notify_all();
+    }
+    return preferOpna_;
+}
+
 void PlayerEngine::cyclePcmMode() {
     auto cur = pcmMode_.load();
     fm::PcmMode next = fm::PcmMode::Auto;
@@ -575,8 +590,9 @@ void PlayerEngine::startAsyncLoad(const fs::path& path) {
     {
         std::lock_guard<std::mutex> vlk(visMtx_);
         vis_.status = PlayStatus::Converting;
+        vis_.nativeMdx = toLowerW(path.extension().wstring()) == L".mdx";
         vis_.title = path.stem().wstring();
-        vis_.subtitle = L"Converting SPC -> YM2151 MDX in memory...";
+        vis_.subtitle = L"Preparing playback...";
         vis_.errorText.clear();
         vis_.filePath = path.wstring();
         vis_.elapsedMs = 0;
@@ -625,7 +641,8 @@ void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode
             fm::fit(song);
             if (requestId_.load() != reqId || quit_.load()) return;
 
-            fm::preparePcm(song, source, opt);
+            fm::IsolatedSamples raw;
+            fm::preparePcm(song, source, opt, &raw);
             if (requestId_.load() != reqId || quit_.load()) return;
 
             result.parts.push_back(fm::encodeDirect(song));
@@ -639,6 +656,7 @@ void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode
                 << song.noteCount << L" notes | "
                 << (result.pdx.empty() ? L"FM-8ch" : L"FM+PCM8");
             result.subtitle = sub.str();
+            result.opna = std::make_unique<Opna>(std::move(song), raw);
         } else {
             result.isSpc = false;
             auto mdxBytes = readAllBytes(path, 16 * 1024 * 1024);
@@ -704,6 +722,8 @@ void PlayerEngine::openPartLocked(int partIdx) {
     mdx_ = mdx_mem_open(mdxBytes.data(), static_cast<int>(mdxBytes.size()),
                         pdxPtr, pdxLen, kSampleRate, maxLoops);
 
+    useOpna_ = preferOpna_ && loaded_.opna;
+    if (useOpna_) loaded_.opna->seek(0);
     if (mdx_) {
         char rawTitle[1024]{};
         mdx_mem_get_title(mdx_, rawTitle, sizeof(rawTitle));
@@ -722,12 +742,14 @@ void PlayerEngine::openPartLocked(int partIdx) {
         {
             std::lock_guard<std::mutex> vlk(visMtx_);
             vis_.title = resolvedTitle;
-            vis_.subtitle = loaded_.subtitle;
+            vis_.subtitle = useOpna_ ? L"YM2608 | FM 6 + SSG 3 + ADPCM 1" : loaded_.subtitle;
+            vis_.meter.fill(0);
+            vis_.meterPeak.fill(0);
             vis_.filePath = loaded_.path.wstring();
             vis_.totalDurationMs = durMs;
             vis_.partIndex = partIdx;
             vis_.partCount = static_cast<int>(loaded_.parts.size());
-            vis_.status = PlayStatus::Playing;
+            vis_.status = status_;
         }
         {
             std::lock_guard<std::mutex> plk(playlistMtx_);
@@ -785,9 +807,8 @@ void PlayerEngine::updateSpectrumAndWaveLocked(const short* pcm, int frames) {
     }
 
     MdxPlayerState st{};
-    if (mdx_) {
-        mdx_mem_get_state(mdx_, &st);
-    }
+    if (useOpna_) st = loaded_.opna->state();
+    else if (mdx_) mdx_mem_get_state(mdx_, &st);
 
     std::lock_guard<std::mutex> vlk(visMtx_);
     vis_.tempo = st.tempo;
@@ -868,6 +889,7 @@ void PlayerEngine::audioLoop() {
     }
 
     int nextBuf = 0;
+    bool fadeIn = false;
     while (!quit_.load()) {
         bool shouldPlay = false;
         bool needResetWave = false;
@@ -888,6 +910,7 @@ void PlayerEngine::audioLoop() {
             }
             if (seekRequested_) {
                 seekRequested_ = false;
+                fadeIn = true;
                 long targetMs = seekTargetMs_;
                 int targetPart = 0;
                 for (int i = 0; i < static_cast<int>(loaded_.partStartMs.size()); ++i) {
@@ -900,10 +923,16 @@ void PlayerEngine::audioLoop() {
                 openPartLocked(currentPart_);
                 if (mdx_) {
                     long localMs = std::max(0L, targetMs - partBaseElapsedMs_);
-                    mdx_mem_skip_ms(mdx_, localMs);
                     MdxPlayerState st{};
-                    mdx_mem_get_state(mdx_, &st);
+                    if (useOpna_) {
+                        loaded_.opna->seek(localMs);
+                        st = loaded_.opna->state();
+                    } else {
+                        mdx_mem_skip_ms(mdx_, localMs);
+                        mdx_mem_get_state(mdx_, &st);
+                    }
                     std::lock_guard<std::mutex> vlk(visMtx_);
+                    std::copy_n(st.track, 16, vis_.track.begin());
                     vis_.elapsedMs = partBaseElapsedMs_ + st.elapsed_ms;
                     vis_.tempo = st.tempo;
                     vis_.totalClock = st.total_count;
@@ -954,8 +983,16 @@ void PlayerEngine::audioLoop() {
                 continue;
             }
             auto& pcm = bufs[nextBuf];
-            int more = mdx_mem_calc_sample(mdx_, pcm.data(), kBufferFrames);
+            int more = useOpna_ ? loaded_.opna->render(pcm.data(), kBufferFrames)
+                                : mdx_mem_calc_sample(mdx_, pcm.data(), kBufferFrames);
 
+            if (fadeIn) {
+                for (int j=0;j<384;++j) {
+                    pcm[j*2]=short(pcm[j*2]*j/384);
+                    pcm[j*2+1]=short(pcm[j*2+1]*j/384);
+                }
+                fadeIn=false;
+            }
             // Apply master volume & mute
             int vol = muted_.load() ? 0 : masterVol_.load();
             if (vol == 0) {

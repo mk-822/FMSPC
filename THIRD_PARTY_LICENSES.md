@@ -5,8 +5,8 @@
 | Artifact | Effective License | Linked Components |
 | --- | --- | --- |
 | Console converter (`FMSPC.exe`) | **LGPL-2.1-or-later** (+ BSD-3-Clause notice) | FMSPC core (LGPL-2.1-or-later), Game_Music_Emu SPC core (LGPL-2.1-or-later), ymfm OPM (BSD-3-Clause) |
-| Windows player (`FMSPCPlayer.exe`) | **GPL-2.0-or-later** (+ BSD-3-Clause notice) | Above + mdxmini (GPL-2.0-or-later) |
-| Android player (`FMSPCPlayer.apk`) | **GPL-3.0-or-later** (+ BSD-3-Clause & Apache-2.0 notices) | Above + AndroidX / Jetpack Compose / Kotlin standard & coroutines libraries (Apache-2.0) |
+| Windows player (`FMSPCPlayer.exe`) | **GPL-2.0-or-later** (+ BSD-3-Clause notice) | Converter components + ymfm OPNA (BSD-3-Clause) + mdxmini (GPL-2.0-or-later) |
+| Android player (`FMSPCPlayer.apk`) | **GPL-3.0-or-later** (+ BSD-3-Clause & Apache-2.0 notices) | Converter components + mdxmini (GPL-2.0-or-later) + AndroidX / Jetpack Compose / Kotlin standard & coroutines libraries (Apache-2.0) |
 
 Full license texts included in this repository:
 
@@ -29,7 +29,7 @@ https://github.com/mk-822/FMSPC
 - License: GNU Lesser General Public License v2.1 or later (`third_party/gme/license.txt`)
 - Local changes: Documented in `third_party/gme/README.md`
 
-### 2. ymfm (OPM subset)
+### 2. ymfm (OPM and OPNA subset)
 - Location: `third_party/ymfm/`
 - Copyright (c) 2021, Aaron Giles
 - Upstream: https://github.com/aaronsgiles/ymfm/tree/7c14828549bcfc0fde5347aa32518eb25386d68b

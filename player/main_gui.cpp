@@ -487,6 +487,17 @@ LRESULT CALLBACK VisPaneProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetFocus(hwnd);
             int x = GET_X_LPARAM(lp);
             int y = GET_Y_LPARAM(lp);
+            if (x >= 8 && x < 96 && y >= 1 && y < 25) {
+                bool opna = app->engine.toggleOpna();
+                TreeView_SetBkColor(app->treeHwnd, opna ? RGB(27,13,6) : RGB(8,8,22));
+                TreeView_SetTextColor(app->treeHwnd, opna ? RGB(255,218,170) : RGB(210,215,250));
+                TreeView_SetLineColor(app->treeHwnd, opna ? RGB(177,83,30) : RGB(78,82,150));
+                SetWindowTextW(app->mainHwnd, opna ? L"FMSPC Player  -  YM2608 / OPNA"
+                    : L"FMSPC Player  -  SPC -> YM2151 MDX Live Player");
+                InvalidateRect(app->mainHwnd, nullptr, FALSE);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             auto hr = app->vis.hitTestClick(x, y, false);
             if (hr.action == player::HitAction::VolumeSet) {
                 app->draggingVol = true;
@@ -650,15 +661,16 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app) {
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
+                bool warm = app->engine.getSnapshot().opna;
                 // Top toolbar background
                 RECT tb{0, 0, app->splitX, kToolbarH};
-                HBRUSH brTb = CreateSolidBrush(RGB(14, 16, 40));
+                HBRUSH brTb = CreateSolidBrush(warm ? RGB(48,24,9) : RGB(14,16,40));
                 FillRect(hdc, &tb, brTb);
                 DeleteObject(brTb);
 
                 // Splitter bar
                 RECT sp{app->splitX, 0, app->splitX + kSplitterW, rc.bottom};
-                HBRUSH brSp = CreateSolidBrush(RGB(68, 70, 145));
+                HBRUSH brSp = CreateSolidBrush(warm ? RGB(175,81,27) : RGB(68,70,145));
                 FillRect(hdc, &sp, brSp);
                 DeleteObject(brSp);
             }

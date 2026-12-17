@@ -1,4 +1,5 @@
 #include "fmspc.hpp"
+#include "fft.hpp"
 #include <algorithm>
 #include <numeric>
 #include <sstream>
@@ -119,6 +120,29 @@ Frame measure(const Samples& in, int begin, int len) {
     f.confidence*=std::clamp(coherent*2,0.,1.);
     normalize(f.spectrum);
     return f;
+}
+
+// A high sampled note can have only 6-10 samples per cycle. Slight
+// detuning then weakens the integer-lag correlation even if the pitch
+// stays clear. Require a narrow peak at the estimated note in both the
+// attack and the sustained loop, not just a bright/noisy transient.
+bool stableHighTone(const Samples& x,int first,double root) {
+    constexpr int size=2048;
+    if (int(x.size())-first<2*size) return false;
+    for (int start:{first,int(x.size())-size}) {
+        std::array<std::complex<double>,size> bins;
+        for (int i=0;i<size;++i)
+            bins[i]=x[start+i]*(.5-.5*std::cos(2*pi*i/(size-1)));
+        fft(bins.data(),size);
+        double band=0,total=0;
+        for (int i=1;i<size/2;++i) {
+            double power=std::norm(bins[i]);
+            total+=power;
+            if (std::abs(i*32000./size-root)<.023*root) band+=power;
+        }
+        if (total<1 || band<.60*total) return false;
+    }
+    return true;
 }
 
 // Algorithm 4 consists of two independently mixed two-operator FM pairs.
@@ -446,7 +470,9 @@ Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise) {
         normalize(w.hit.spectrum);
     }
     if (w.root>0 && w.periodicity>=(w.looped ? .48:.6)
-        && (w.root<3000 || w.periodicity>.88) && (w.looped || w.brightness<1.1)) {
+        && (w.root<3000 || w.periodicity>.88 ||
+            (w.looped && w.periodicity>=.60 && stableHighTone(x,first,w.root)))
+        && (w.looped || w.brightness<1.1)) {
         w.kind="tone";
         // A decaying bass sample can repeat every two cycles. If almost all
         // its energy lies on even harmonics, represent the shorter cycle.

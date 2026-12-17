@@ -115,7 +115,10 @@ bool usedAsCymbal(const Song&, int id);
 Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise);
 void fit(Song&, FitMode mode=FitMode::Auto);
 void searchOpm(Wave&, double hz, bool halfRate, FitMode mode);
-void preparePcm(Song&, const Bytes&, const Options&);
+// Windows OPNA playback optionally needs the isolated 32 kHz signals
+// before downsampling and encoding the X68000 PDX.
+using IsolatedSamples = std::vector<std::vector<short>>;
+void preparePcm(Song&, const Bytes&, const Options&, IsolatedSamples* raw=nullptr);
 Bytes encodeDirect(const Song&);
 std::vector<Part> encode(const Song&);
 std::string opm(const Song&);

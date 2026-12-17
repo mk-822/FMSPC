@@ -1,0 +1,549 @@
+#include "opna.hpp"
+#include <ymfm_opn.h>
+#include <algorithm>
+#include <cmath>
+#include <map>
+
+namespace player {
+namespace {
+constexpr int clockHz=7987200, chipRate=clockHz/48, rate=44100;
+constexpr int ssg=6, adpcm=9;
+int priority(const fm::Wave& w) {
+    if (w.route.find("PCM-voice")==0) return 3;
+    if (w.route=="PCM-snare") return 2;
+    if (w.route=="PCM-kick") return 1;
+    return 0;
+}
+
+// A sampled drum may have been classified as a pitched tone before
+// the PCM pass. Conversely some short calls initially look like metal.
+bool noiseDrum(const fm::Wave& w) {
+    if (w.route.find("PCM-voice")==0) return false;
+    return w.kind=="metal" || w.kind=="snare" || w.kind=="kick" ||
+           w.route=="PCM-tom" || w.route=="PCM-snare" || w.route=="PCM-kick";
+}
+
+// Compare the harmonic amplitudes with the odd 1/n series of a square.
+// A sine alone correlates well too, so require a third harmonic.
+double squareFit(const fm::Wave& w) {
+    if (w.kind!="tone" || w.periodicity<.45 || w.spectrum[0]<.3) return 0;
+    double dot=0,norm=0;
+    for (int i=0;i<fm::harmonics;i+=2) {
+        dot+=w.spectrum[i]/(i+1);
+        norm+=1./((i+1)*(i+1));
+    }
+    double third=w.spectrum[2]/w.spectrum[0];
+    return dot/std::sqrt(norm)*std::clamp(third/.20,.6,1.);
+}
+
+// OPNA FM can recover a strong upper partial with operator multiples.
+// The SSG has only its square-wave period. Follow an isolated partial
+// when the apparent fundamental and all intervening harmonics are absent.
+int squareMultiple(const fm::Wave& w) {
+    if (w.kind!="tone" || w.periodicity<.6) return 1;
+    for (int i=0;i<fm::harmonics;++i) {
+        if (w.spectrum[i]>.94) return i+1;
+        if (w.spectrum[i]>.08) break;
+    }
+    return 1;
+}
+
+struct Sample {
+    fm::Bytes data;
+    double rms=1;
+    // Yamaha Delta-T: high nibble first, predictor restarts at every key-on.
+    void encode(const std::vector<short>& raw) {
+        int peak=1,value=0,step=127;
+        for (int v:raw) peak=std::max(peak,std::abs(v));
+        data.resize(((raw.size()+1)/2+2+31)&~size_t(31));
+        double energy=0;
+        double ring[320]{};
+        for (size_t i=0;i<2*data.size();++i) {
+            int target=i<raw.size() ? raw[i]*27000/peak : 0;
+            int diff=target-value;
+            int mag=std::min(7,std::abs(diff)*4/step);
+            int delta=(2*mag+1)*step/8;
+            value=std::clamp(value+(diff<0 ? -delta:delta),-32768,32767);
+            constexpr int scale[]={57,57,57,57,77,102,128,153};
+            step=std::clamp(step*scale[mag]/64,127,24576);
+            data[i/2]|=(mag+(diff<0 ? 8:0))<<((i&1)?0:4);
+            energy+=double(value)*value-ring[i%320];
+            ring[i%320]=double(value)*value;
+            rms=std::max(rms,std::sqrt(energy/320));
+        }
+    }
+};
+
+struct Event {
+    const fm::Note* note;
+    int start,end;
+    double peak,fit;
+    int rank,track;
+};
+using Lane=std::vector<Event>;
+}
+
+struct Opna::Impl : ymfm::ymfm_interface {
+    fm::Song song;
+    std::vector<Sample> samples;
+    std::vector<int> multiples;
+    std::array<Lane,10> lanes;
+    std::array<size_t,10> index{};
+    std::array<const Event*,10> playing{};
+    MdxPlayerState view{};
+    const Sample* memory=nullptr;
+    ymfm::ym2608 chip;
+    int64_t frame=0;
+    int nextStep=0,phase=0;
+    int noiseMask=0;
+    std::array<double,3> noiseBias{};
+    double gain=1,dc=0;
+    uint8_t ymfm_external_read(ymfm::access_class type,uint32_t addr) override {
+        return type==ymfm::ACCESS_ADPCM_B && memory && addr<memory->data.size() ? memory->data[addr] : 0;
+    }
+    void reg(int addr,int val) {
+        int port=addr>=256 ? 2:0;
+        chip.write(port,uint8_t(addr));
+        chip.write(port+1,uint8_t(val));
+    }
+
+    Impl(fm::Song&& s,const fm::IsolatedSamples& raw):song(std::move(s)),samples(raw.size()),chip(*this) {
+        chip.set_fidelity(ymfm::OPN_FIDELITY_MIN);
+        for (auto& w:song.waves) multiples.push_back(squareMultiple(w));
+        std::vector<Event> events;
+        std::vector<double> peaks;
+        for (int ch=0;ch<8;++ch) for (const auto& n:song.tracks[ch]) {
+            if (n.points.empty()) continue;
+            auto& w=song.waves[n.wave];
+            int rank=n.slot>=0 && n.slot<int(raw.size()) && !raw[n.slot].empty() ? priority(w):0;
+            if (rank && samples[n.slot].data.empty()) samples[n.slot].encode(raw[n.slot]);
+            double power=0,peak=0;
+            for (int i=0;i<int(n.points.size());++i) {
+                power+=n.fmPower(i);
+                if (i>=5) power-=n.fmPower(i-5);
+                peak=std::max(peak,std::sqrt(std::max(0.,power)/5));
+            }
+            peaks.push_back(peak);
+            // Percussion and sample fallbacks need FM more than pitched
+            // lines do when the six channels fill up.
+            double fit=w.kind=="tone" && n.slot<0 ? squareFit(w):-1.;
+            if (fit<0 && !rank && w.kind!="metal") fit=-.5;
+            // On unavoidable overflow prefer a hat/crash over a drum
+            // whose identity depends on the pitch of its body.
+            if (noiseDrum(w) && w.kind=="metal") fit=-.25;
+            events.push_back({&n,n.start,n.end(),peak,fit,rank,ch});
+        }
+        if (!peaks.empty()) {
+            std::sort(peaks.rbegin(),peaks.rend());
+            gain=2200/std::max(1.,peaks[peaks.size()/100]);
+        }
+        std::stable_sort(events.begin(),events.end(),[](const Event& a,const Event& b){
+            if (a.start!=b.start) return a.start<b.start;
+            if (a.rank!=b.rank) return a.rank>b.rank;
+            return a.fit>b.fit;
+        });
+        Lane notes;
+        for (auto e:events) {
+            auto& bus=lanes[adpcm];
+            if (e.rank && (bus.empty() || bus.back().end<=e.start)) bus.push_back(e);
+            else if (e.rank && e.rank>bus.back().rank) {
+                auto tail=bus.back();
+                bus.back().end=tail.start=e.start;
+                bus.push_back(e);
+                notes.push_back(tail);
+            } else notes.push_back(e);
+        }
+        thinChords(notes);
+        route(notes);
+    }
+
+    // A seventh copy of the same soft FM patch stands out distinctly
+    // on square wave. Only trim homogeneous overflow, leaving unrelated
+    // parts, genuine square patches and ADPCM arbitration alone.
+    static void thinChords(Lane& notes) {
+        std::array<Event*,8> held{};
+        for (auto& e:notes) {
+            held[e.track]=&e;
+            if (e.fit<0 || e.fit>=.80) continue;
+            std::array<Event*,8> group{};
+            int n=0;
+            for (auto a:held)
+                if (a && a->end>e.start && a->note->wave==e.note->wave)
+                    group[n++]=a;
+            if (n<=ssg) continue;
+
+            // Protect the outer voices and the louder lead. Drop a
+            // quieter delayed unison first, otherwise a soft inner part.
+            std::array<double,8> pitch{};
+            double low=1e9,high=0;
+            for (int i=0;i<n;++i) {
+                auto note=group[i]->note;
+                pitch[i]=note->points[e.start-note->start].pitch;
+                low=std::min(low,pitch[i]);
+                high=std::max(high,pitch[i]);
+            }
+            double best=1e30;
+            Event* omit=nullptr;
+            for (int i=0;i<n;++i) {
+                auto a=group[i];
+                double cost=a->peak;
+                if (pitch[i]==low || pitch[i]==high) cost*=2;
+                for (int j=0;j<n;++j) {
+                    if (i==j || std::abs(pitch[i]-pitch[j])>.012*pitch[i]) continue;
+                    if (a->peak<group[j]->peak ||
+                        (a->peak==group[j]->peak && a->start>group[j]->start)) {
+                        cost*=.1;
+                        break;
+                    }
+                }
+                if (cost<best) {best=cost; omit=a;}
+            }
+            // Retain the portion already heard before the overlap.
+            omit->end=e.start;
+        }
+        notes.erase(std::remove_if(notes.begin(),notes.end(),
+            [](const Event& e){return e.start>=e.end;}),notes.end());
+    }
+
+    // Evaluate the actual chords left after ADPCM arbitration. First try a
+    // single FM/SSG choice for every instrument for the entire song.
+    void route(const Lane& notes) {
+        const int waves=int(song.waves.size());
+        std::vector<bool> square(waves*8);
+        std::vector<double> fit(waves,-1);
+        std::vector<int> count(waves);
+        std::map<std::vector<int>,int> chords;
+        std::array<const Event*,8> active{};
+        for (size_t i=0;i<notes.size();++i) {
+            const auto& e=notes[i];
+            int w=e.note->wave;
+            fit[w]=e.fit;
+            ++count[w];
+            active[e.track]=&e;
+            if (i+1<notes.size() && notes[i+1].start==e.start) continue;
+            std::vector<int> chord;
+            for (auto a:active) if (a && a->end>e.start)
+                chord.push_back(a->note->wave*8+a->track);
+            if (chord.size()>3) ++chords[chord];
+        }
+
+        std::vector<int> tones;
+        for (int w=0;w<waves;++w) if (fit[w]>=0) tones.push_back(w);
+        auto assign=[&](int w,bool value) {
+            std::fill_n(square.begin()+8*w,8,value);
+        };
+        for (int w:tones) assign(w,fit[w]>=.91);
+        auto conflicts=[&]() {
+            int loss=0;
+            for (auto& [chord,n]:chords) {
+                int q=0;
+                for (int id:chord) q+=square[id];
+                loss+=n*(std::max(0,q-3)+std::max(0,int(chord.size())-q-6));
+            }
+            return loss;
+        };
+        // Prefer a fixed solution when possible. For infeasible chords,
+        // weigh a few overflow notes against moving a whole unsuitable
+        // instrument to square waves. Drums are never nominated for SSG.
+        struct Cost {
+            int overflow;
+            double mismatch;
+            bool operator<(const Cost& other) const {
+                if ((!overflow)!=(!other.overflow)) return !overflow;
+                return overflow+.5*mismatch < other.overflow+.5*other.mismatch;
+            }
+        };
+        auto score=[&]() {
+            double cost=0;
+            for (int w:tones) if (square[8*w]!=(fit[w]>=.91))
+                cost+=std::abs(fit[w]-.91)*std::sqrt(count[w]);
+            return Cost{conflicts(),cost};
+        };
+        auto best=score();
+        if (best.overflow && tones.size()<=14 && (chords.size()<<tones.size())<=2000000) {
+            auto winner=square;
+            for (unsigned mask=0;mask<(1u<<tones.size());++mask) {
+                for (size_t i=0;i<tones.size();++i) assign(tones[i],(mask>>i)&1);
+                auto trial=score();
+                if (trial<best) { best=trial; winner=square; }
+            }
+            square=winner;
+        } else if (best.overflow) {
+            // Bound work on large banks. Greedily fix the most conflicts.
+            for (int pass=0;pass<16 && best.overflow;++pass) {
+                int change=-1;
+                for (int w:tones) {
+                    assign(w,!square[8*w]);
+                    auto trial=score();
+                    assign(w,!square[8*w]);
+                    if (trial<best) { best=trial; change=w; }
+                }
+                if (change<0) break;
+                assign(change,!square[8*change]);
+            }
+        }
+        // If a polyphonic patch must be split, prefer stable SPC parts,
+        // but avoid separating two tracks alternating the same melody.
+        if (best.overflow) {
+            std::vector<int> previous(waves,-1),alternations(8*waves);
+            for (auto& e:notes) {
+                int w=e.note->wave,id=8*w+e.track;
+                if (previous[w]>=0 && previous[w]!=id) {
+                    ++alternations[previous[w]];
+                    ++alternations[id];
+                }
+                previous[w]=id;
+            }
+            for (int w:tones) for (int id=w*8;id<w*8+8;++id) {
+                if (alternations[id]>=best.overflow) continue;
+                square[id].flip();
+                int trial=conflicts();
+                if (trial+alternations[id]<best.overflow) best.overflow=trial;
+                else square[id].flip();
+            }
+        }
+        // For the remaining crowded chords, reserve FM for percussion.
+        // Plan any exception over its entire note before emitting lanes.
+        std::vector<bool> useSquare;
+        for (auto& e:notes) useSquare.push_back(square[8*e.note->wave+e.track]);
+        if (best.overflow) {
+            std::vector<int> total(notes.size()),used(notes.size());
+            std::vector<size_t> end;
+            for (size_t i=0;i<notes.size();++i) {
+                size_t j=i;
+                for (;j<notes.size() && notes[j].start<notes[i].end;++j) {
+                    ++total[j];
+                    used[j]+=useSquare[i];
+                }
+                end.push_back(j);
+            }
+            std::array<size_t,8> held;
+            held.fill(notes.size());
+            for (size_t i=0;i<notes.size();++i) {
+                held[notes[i].track]=i;
+                bool toSSG=total[i]-used[i]>6;
+                if (!toSSG && used[i]<=3) continue;
+                size_t pick=i;
+                double bestFit=-10;
+                for (size_t k:held) {
+                    if (k>=notes.size() || end[k]<=i || useSquare[k]==toSSG) continue;
+                    double merit=toSSG ? notes[k].fit : -notes[k].fit;
+                    if (merit<=bestFit) continue;
+                    // Do not undo a previously satisfied capacity limit.
+                    size_t j=k;
+                    while (j<i && (toSSG ? used[j]<3 : total[j]-used[j]<6)) ++j;
+                    if (j==i) { pick=k; bestFit=merit; }
+                }
+                useSquare[pick]=toSSG;
+                for (size_t j=pick;j<end[pick];++j) used[j]+=toSSG ? 1:-1;
+            }
+        }
+
+        // Each note now fits on a free lane until key-off.
+        for (size_t i=0;i<notes.size();++i) {
+            int first=useSquare[i] ? ssg:0;
+            int last=useSquare[i] ? adpcm:ssg;
+            for (int ch=first;ch<last;++ch) {
+                auto& lane=lanes[ch];
+                if (!lane.empty() && lane.back().end>notes[i].start) continue;
+                lane.push_back(notes[i]);
+                break;
+            }
+        }
+    }
+    static int key(int ch) { return ch<3 ? ch:ch+1; }
+    void release(int ch) {
+        if (ch<ssg) reg(0x28,key(ch));
+        else if (ch<adpcm) {
+            reg(8+ch-ssg,0);
+            noiseBias[ch-ssg]=0;
+        }
+        else {reg(0x100,1); reg(0x10b,0);}
+        view.track[ch].key_on=0;
+        view.track[ch].note=-1;
+    }
+
+    void control(int ch,const Event& e,int step,bool onset) {
+        const auto& note=*e.note;
+        const auto& w=song.waves[note.wave];
+        const auto& patch=w.patch;
+        int j=step-note.start;
+        auto point=note.points[j];
+        double hz=std::max(1.,w.root*point.pitch/4096.);
+        if (ch>=ssg && ch<adpcm && !noiseDrum(w)) hz*=multiples[note.wave];
+        if (w.kind=="metal") hz=std::clamp(hz,90.,260.);
+        int pan=(point.pan&1 ? 128:0)|(point.pan&2 ? 64:0);
+        int lo=std::max(0,j-3),hi=std::min(int(note.points.size()),j+4);
+        double sum=0;
+        for (int i=lo;i<hi;++i) sum+=note.fmPower(i);
+        double fade=song.fade ? std::clamp(double(song.duration-step*fm::stepMs)/song.fade,0.,1.):1.;
+        double rms=std::sqrt(sum/(hi-lo))*gain*fade;
+        if (point.pan!=3) rms*=1.414;
+        auto& t=view.track[ch];
+        t.note=t.last_note=std::clamp(int(std::round(fm::midi(hz)-fm::mdxZero)),0,95);
+        t.pan=ch>=ssg && ch<adpcm ? 3:point.pan;
+        t.key_on=1;
+        t.voice=note.wave;
+        t.volume=std::clamp(int(127*std::sqrt(rms/2600)),0,127);
+        t.mml_ptr=j;
+        if (ch==adpcm) {
+            if (onset) {
+                memory=&samples[note.slot];
+                int end=int(memory->data.size()/32)-1;
+                constexpr int delta=int(65536.*32000*144/clockHz+.5);
+                reg(0x100,1);
+                reg(0x101,pan|2);
+                reg(0x102,0); reg(0x103,0);
+                reg(0x104,end); reg(0x105,end>>8);
+                reg(0x10c,255); reg(0x10d,255);
+                reg(0x109,delta); reg(0x10a,delta>>8);
+                reg(0x100,0xa0);
+            }
+            reg(0x10b,std::clamp(int(512*gain*fade*e.peak/memory->rms+.5),0,255));
+        } else if (ch>=ssg) {
+            int q=ch-ssg;
+            if (onset) {
+                if (noiseDrum(w)) noiseMask|=1<<q;
+                else noiseMask&=~(1<<q);
+                // R7 uses active-low enables. Select exactly one source
+                // per lane without changing the other two SSG voices.
+                reg(7,noiseMask|((7^noiseMask)<<3));
+            }
+            if (noiseMask&(1<<q)) {
+                t.note=t.last_note=-1;
+            } else {
+                int period=std::clamp(int(clockHz/(64*hz)+.5),1,4095);
+                reg(q*2,period); reg(q*2+1,period>>8);
+            }
+            int level=int(std::round(15+2*std::log2(std::max(1.,rms)/2700)));
+            level=std::clamp(level,0,15);
+            reg(8+q,level);
+            // ymfm outputs unipolar SSG noise. Subtract its expected DC
+            // at each volume step so the envelope does not create a thump.
+            // Fixed-level entries from ssg_engine::output, half duty times
+            // the YM2608 SSG mix factor of 2/3.
+            constexpr int amplitude[]={0,141,222,306,441,585,836,1112,
+                                       1595,2146,3081,4135,6006,8155,11976,16382};
+            noiseBias[q]=(noiseMask&(1<<q)) ? amplitude[level]/3.:0.;
+        } else {
+            int port=(ch>=3 ? 256:0)+ch%3;
+            if (onset) reg(0xb0+port,patch.feedback*8+patch.algorithm);
+            reg(0xb4+port,pan);
+            // OPN phase increment is FNUM * 2^(BLOCK-1) at clock/144.
+            double fnum=hz*std::exp2(patch.keyShift/12.)*144*2097152/clockHz;
+            int block=0;
+            while (fnum>2047 && block<7) {fnum*=.5; ++block;}
+            int f=std::clamp(int(fnum+.5),1,2047);
+            reg(0xa4+port,block*8+(f>>8)); reg(0xa0+port,f);
+            double level=fm::tl(std::max(.00001,rms/2896))+patch.trim;
+            for (int i=0;i<4;++i) {
+                auto& o=patch.op[i];
+                int addr=port+4*i;
+                if (onset) {
+                    // OPNA has DT1 only. Approximate OPM DT2 on modulators.
+                    constexpr double ratio[]={1,1.4142,1.5708,1.7300};
+                    int mul=o.mul;
+                    if (!patch.carrier(i) && o.dt2)
+                        mul=std::min(15,int(std::round((mul ? mul:.5)*ratio[o.dt2])));
+                    reg(0x30+addr,o.dt1*16+mul);
+                    reg(0x50+addr,o.keyScale*64+o.attack);
+                    reg(0x60+addr,o.decay);
+                    reg(0x70+addr,o.sustain);
+                    reg(0x80+addr,o.sl*16+o.release);
+                }
+                if (patch.carrier(i)) {
+                    double age=j*fm::stepMs;
+                    double decay=std::min(4.*o.sl,16*age/(130*std::exp2((14-o.decay)*.5)));
+                    reg(0x40+addr,std::clamp(int(o.level+level-decay+.5),0,127));
+                } else if (onset) reg(0x40+addr,o.level);
+            }
+            if (onset) reg(0x28,0xf0|key(ch));
+        }
+    }
+
+    void tick(int step) {
+        bool retrigger=false;
+        for (int i=0;i<10;++i) {
+            if (playing[i] && playing[i]->end<=step) {
+                release(i);
+                retrigger|=i<ssg;
+                playing[i]=nullptr;
+            }
+        }
+        if (retrigger) {
+            // Let the FM key-off latch before a same-step key-on.
+            ymfm::ym2608::output_data discard[3];
+            chip.generate(discard,3);
+        }
+        for (int i=0;i<10;++i) {
+            const auto& lane=lanes[i];
+            auto& k=index[i];
+            while (k<lane.size() && lane[k].end<=step) ++k;
+            if (k==lane.size() || lane[k].start>step) continue;
+            if (!playing[i] || step%3==0) control(i,lane[k],step,!playing[i]);
+            playing[i]=&lane[k];
+        }
+    }
+
+    void seek(int ms) {
+        chip.reset();
+        reg(0x29,0x80);
+        noiseMask=0;
+        noiseBias.fill(0);
+        reg(6,1); // Fastest shared YM2608 noise clock, independent of pitch.
+        reg(7,0x38);
+        playing.fill(nullptr);
+        memory=nullptr;
+        phase=0; dc=0;
+        view={}; view.tracks=10; view.tempo=235;
+        for (auto& t:view.track) t.note=t.last_note=-1;
+        int target=std::clamp(ms,0,song.duration);
+        int from=std::max(0,target-120);
+        // Prime an in-progress ADPCM predictor from its actual attack.
+        for (auto& e:lanes[adpcm]) {
+            if (e.start*fm::stepMs>target) break;
+            if (e.end*fm::stepMs>target) from=std::min(from,e.start*fm::stepMs);
+        }
+        nextStep=from/fm::stepMs;
+        for (int i=0;i<10;++i) {
+            auto& lane=lanes[i];
+            index[i]=std::lower_bound(lane.begin(),lane.end(),nextStep,
+                [](const Event& e,int time){return e.end<time;})-lane.begin();
+        }
+        frame=int64_t(nextStep)*fm::stepMs*rate/1000;
+        render(nullptr,int(int64_t(target)*rate/1000-frame));
+    }
+
+    bool render(short* out,int frames) {
+        for (int n=0;n<frames;++n,++frame) {
+            if (frame*1000>=int64_t(song.duration)*rate) {
+                if (out) std::fill(out+2*n,out+2*frames,0);
+                break;
+            }
+            if (frame*1000>=int64_t(nextStep)*fm::stepMs*rate) tick(nextStep++);
+            phase+=chipRate;
+            int count=phase/rate;
+            phase%=rate;
+            ymfm::ym2608::output_data data[4];
+            chip.generate(data,count);
+            double mix[3]{};
+            for (int i=0;i<count;++i) for (int j=0;j<3;++j) mix[j]+=data[i].data[j];
+            double psg=mix[2]/count-noiseBias[0]-noiseBias[1]-noiseBias[2];
+            dc+=.003*(psg-dc);
+            if (!out) continue;
+            for (int i=0;i<2;++i)
+                out[2*n+i]=short(std::clamp(mix[i]/count+.50*(psg-dc),-32767.,32767.));
+        }
+        view.elapsed_ms=long(frame*1000/rate);
+        view.total_count=long(view.elapsed_ms/fm::tickMs);
+        return view.elapsed_ms<song.duration;
+    }
+};
+
+Opna::Opna(fm::Song&& s,const fm::IsolatedSamples& samples)
+    :impl(std::make_unique<Impl>(std::move(s),samples)) { seek(0); }
+Opna::~Opna()=default;
+void Opna::seek(int ms) { impl->seek(ms); }
+bool Opna::render(short* out,int frames) { return impl->render(out,frames); }
+MdxPlayerState Opna::state() const { return impl->view; }
+}

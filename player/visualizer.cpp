@@ -28,20 +28,38 @@ constexpr COLORREF kHighlightBg  = RGB(104, 104, 178);
 constexpr COLORREF kBtnBg        = RGB(18, 20, 52);
 constexpr COLORREF kBtnActiveBg  = RGB(92, 92, 176);
 
+// All GDI drawing happens on the UI thread. Preserve warning reds and
+// use copper shadows, tangerine meters and cream highlights for OPNA.
+thread_local double warmth = 0;
+COLORREF tint(COLORREF c) {
+    if (!warmth) return c;
+    int r=GetRValue(c),g=GetGValue(c),b=GetBValue(c);
+    COLORREF warm = c;
+    if (c==kBgBlack) warm=RGB(14,6,2);
+    else if (c==kTextCyan) warm=RGB(255,173,64);
+    else if (c==kKeyActive || c==kKeyActiveBlk) warm=RGB(255,210,45);
+    else if (c==kBorderBlue) warm=RGB(185,77,18);
+    else if (c==kBtnActiveBg) warm=RGB(197,83,17);
+    else if (b>=r && b>=g)
+        warm=RGB(b, (g*2+r)/3, std::max(0,r*2-b));
+    auto blend=[](int a,int z){return int(a+(z-a)*warmth+.5);};
+    return RGB(blend(r,GetRValue(warm)),blend(g,GetGValue(warm)),blend(b,GetBValue(warm)));
+}
+
 void fillRectSolid(HDC hdc, const RECT& r, COLORREF col) {
-    HBRUSH br = CreateSolidBrush(col);
+    HBRUSH br = CreateSolidBrush(tint(col));
     FillRect(hdc, &r, br);
     DeleteObject(br);
 }
 
 void frameRectSolid(HDC hdc, const RECT& r, COLORREF col) {
-    HBRUSH br = CreateSolidBrush(col);
+    HBRUSH br = CreateSolidBrush(tint(col));
     FrameRect(hdc, &r, br);
     DeleteObject(br);
 }
 
 void drawLine(HDC hdc, int x1, int y1, int x2, int y2, COLORREF col, int width = 1) {
-    HPEN pen = CreatePen(PS_SOLID, width, col);
+    HPEN pen = CreatePen(PS_SOLID, width, tint(col));
     HPEN old = (HPEN)SelectObject(hdc, pen);
     MoveToEx(hdc, x1, y1, nullptr);
     LineTo(hdc, x2, y2);
@@ -246,6 +264,16 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     const int H = rc.bottom - rc.top;
     if (W < 300 || H < 240) return;
 
+    ULONGLONG now=GetTickCount64();
+    if (snap.opna!=orangeTarget_) {
+        orangeTarget_=snap.opna;
+        orangeStart_=orange_;
+        transition_=now;
+    }
+    double t=std::min(1.,(now-transition_)/420.);
+    double eased=t*t*(3-2*t);
+    warmth=orange_=orangeStart_+((orangeTarget_ ? 1.:0.)-orangeStart_)*eased;
+    bool opna=snap.opna && !snap.nativeMdx;
     // Double buffer
     HDC memDC = CreateCompatibleDC(hdc);
     HBITMAP bmp = CreateCompatibleBitmap(hdc, W, H);
@@ -264,14 +292,16 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     drawLine(memDC, 0, headerH - 1, W, headerH - 1, kBorderBlue);
 
     SelectObject(memDC, fontLogo_);
-    SetTextColor(memDC, RGB(110, 115, 195));
+    SetTextColor(memDC, tint(RGB(110, 115, 195)));
     TextOutW(memDC, 12, 3, L"FMSPC", 5);
-    SetTextColor(memDC, kTextWhite);
+    SetTextColor(memDC, tint(kTextWhite));
     TextOutW(memDC, 10, 2, L"FMSPC", 5);
 
     SelectObject(memDC, fontMed_);
-    SetTextColor(memDC, kTextLavender);
-    TextOutW(memDC, 104, 6, L"MDXWin-style Player for X68000 / YM2151 + PCM8", 46);
+    SetTextColor(memDC, tint(kTextLavender));
+    const wchar_t* subtitle=opna ? L"OPNA  /  YM2608     FM 6 + SSG 3 + ADPCM"
+        : L"MDXWin-style Player for X68000 / YM2151 + PCM8";
+    TextOutW(memDC, 104, 6, subtitle, int(wcslen(subtitle)));
 
     std::wstring rightHdr = L"44100Hz  ";
     if (snap.status == PlayStatus::Playing) rightHdr += L"[PLAYING]";
@@ -279,7 +309,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     else if (snap.status == PlayStatus::Paused) rightHdr += L"[PAUSED]";
     else if (snap.status == PlayStatus::Error) rightHdr += L"[ERROR]";
     else rightHdr += L"[STOP]";
-    SetTextColor(memDC, snap.status == PlayStatus::Playing ? kKeyActive : kTextCyan);
+    SetTextColor(memDC, tint(snap.status == PlayStatus::Playing ? kKeyActive : kTextCyan));
     RECT rhRc{W - 220, 6, W - 8, headerH - 2};
     DrawTextW(memDC, rightHdr.c_str(), -1, &rhRc, DT_RIGHT | DT_SINGLELINE);
 
@@ -298,9 +328,10 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     // 2. LEFT TOP: OPM 8 TRACKS KEYBOARDS & PARAMS
     // =========================================================================
     const int trackAreaH = mainH - 22; // leave 22px at bottom for PCM8 activity strip
-    const int trackRowH = trackAreaH / 8;
+    const int keys=opna ? 9:8;
+    const int trackRowH = trackAreaH / keys;
 
-    for (int t = 0; t < 8; ++t) {
+    for (int t = 0; t < keys; ++t) {
         int ty = topY + t * trackRowH;
         const auto& tr = snap.track[t];
 
@@ -309,12 +340,15 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
         SelectObject(memDC, fontSmall_);
 
         wchar_t line1[128];
+        bool noise=opna && t>=6 && tr.key_on && tr.note<0;
         int keyShow = (tr.note >= 0) ? tr.note : (tr.last_note >= 0 ? tr.last_note : 0);
-        swprintf(line1, 128, L"OPM Tr%02d  K:%02d  D:%+3d  P:%ls  @:%03d  @v:%03d  Ofs:%04X",
-                 t + 1, keyShow, tr.detune, panText(tr.pan),
-                 tr.voice & 0xFF, tr.volume & 0x7F, tr.mml_ptr & 0xFFFF);
+        wchar_t keyText[8];
+        swprintf(keyText,8,L"%02d",keyShow);
+        swprintf(line1, 128, L"%ls Tr%02d  K:%ls  D:%+3d  P:%ls  @:%03d  @v:%03d  %ls:%04X",
+                 opna ? (t<6 ? L"FM " : L"SSG") : L"OPM", opna && t>=6 ? t-5:t+1, noise ? L"NS":keyText, tr.detune, panText(tr.pan),
+                 tr.voice & 0xFF, tr.volume & 0x7F, opna ? L"Age":L"Ofs", tr.mml_ptr & 0xFFFF);
 
-        SetTextColor(memDC, tr.key_on ? kTextWhite : kTextLavender);
+        SetTextColor(memDC, tint(tr.key_on ? kTextWhite : kTextLavender));
         TextOutW(memDC, 6, ty + 1, line1, (int)wcslen(line1));
 
         // Mini LED dot for active note
@@ -329,20 +363,26 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     // PCM8 Activity Strip (Tr09..Tr16) below FM keyboards
     int pcmY = topY + trackAreaH + 2;
     SelectObject(memDC, fontSmall_);
-    SetTextColor(memDC, kTextCyan);
-    TextOutW(memDC, 6, pcmY + 3, L"PCM8:", 5);
-    int padStartX = 44;
-    int padW = std::max(24, (leftW - padStartX - 6) / 8);
-    for (int p = 0; p < 8; ++p) {
-        const auto& tr = snap.track[8 + p];
-        RECT pr{padStartX + p * padW, pcmY + 1, padStartX + (p + 1) * padW - 3, pcmY + 18};
-        bool on = (tr.key_on != 0) || (snap.meter[8 + p] > 0.08f);
-        fillRectSolid(memDC, pr, on ? RGB(60, 150, 255) : RGB(16, 18, 42));
-        frameRectSolid(memDC, pr, on ? kTextCyan : kBorderBlue);
-        wchar_t lbl[16];
-        swprintf(lbl, 16, L"P%d", p + 1);
-        SetTextColor(memDC, on ? kBgBlack : kTextDim);
-        DrawTextW(memDC, lbl, -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SetTextColor(memDC, tint(kTextCyan));
+    if (opna) {
+        TextOutW(memDC,6,pcmY+3,L"ADPCM",5);
+        RECT br{54,pcmY+3,leftW-6,pcmY+15};
+        drawSegmentedBar(memDC,br,snap.meter[9],snap.meterPeak[9],false);
+    } else {
+        TextOutW(memDC, 6, pcmY + 3, L"PCM8:", 5);
+        int padStartX = 44;
+        int padW = std::max(24, (leftW - padStartX - 6) / 8);
+        for (int p = 0; p < 8; ++p) {
+            const auto& tr = snap.track[8 + p];
+            RECT pr{padStartX + p * padW, pcmY + 1, padStartX + (p + 1) * padW - 3, pcmY + 18};
+            bool on = (tr.key_on != 0) || (snap.meter[8 + p] > 0.08f);
+            fillRectSolid(memDC, pr, on ? RGB(60, 150, 255) : RGB(16, 18, 42));
+            frameRectSolid(memDC, pr, on ? kTextCyan : kBorderBlue);
+            wchar_t lbl[16];
+            swprintf(lbl, 16, L"P%d", p + 1);
+            SetTextColor(memDC, tint(on ? kBgBlack : kTextDim));
+            DrawTextW(memDC, lbl, -1, &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 
     // =========================================================================
@@ -354,7 +394,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     volAreaRc_ = {rightX, topY, rightX + volW, topY + 32};
 
     SelectObject(memDC, fontSmall_);
-    SetTextColor(memDC, snap.muted ? RGB(255, 110, 110) : kTextWhite);
+    SetTextColor(memDC, tint(snap.muted ? RGB(255, 110, 110) : kTextWhite));
     wchar_t volTxt[64];
     if (snap.muted) {
         swprintf(volTxt, 64, L"MASTER VOL  MUTE");
@@ -367,7 +407,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     RECT muteRc{rightX + volW - 38, topY - 1, rightX + volW, topY + 13};
     fillRectSolid(memDC, muteRc, snap.muted ? RGB(175, 42, 52) : kBtnBg);
     frameRectSolid(memDC, muteRc, snap.muted ? RGB(255, 130, 130) : kBorderBlue);
-    SetTextColor(memDC, snap.muted ? kTextWhite : kTextLavender);
+    SetTextColor(memDC, tint(snap.muted ? kTextWhite : kTextLavender));
     DrawTextW(memDC, L"MUTE", -1, &muteRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     buttons_.push_back({muteRc, HitAction::ToggleMute});
 
@@ -376,7 +416,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     RECT volIncRc{rightX + volW - 16, topY + 15, rightX + volW, topY + 31};
     fillRectSolid(memDC, volDecRc, kBtnBg);
     frameRectSolid(memDC, volDecRc, kBorderBright);
-    SetTextColor(memDC, kTextWhite);
+    SetTextColor(memDC, tint(kTextWhite));
     DrawTextW(memDC, L"-", -1, &volDecRc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     buttons_.push_back({volDecRc, HitAction::VolumeDown});
 
@@ -400,7 +440,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     }
 
     // Master L/R output peak meters
-    SetTextColor(memDC, kTextLavender);
+    SetTextColor(memDC, tint(kTextLavender));
     TextOutW(memDC, rightX, topY + 34, L"Output L/R", 10);
     RECT lrL{rightX, topY + 47, rightX + volW, topY + 54};
     RECT lrR{rightX, topY + 57, rightX + volW, topY + 64};
@@ -409,7 +449,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
 
     // Right half of right-top: 7-seg Play Time, Loop Count, TimerB/Clock
     int digX = rightX + volW + 12;
-    SetTextColor(memDC, kTextLavender);
+    SetTextColor(memDC, tint(kTextLavender));
     TextOutW(memDC, digX, topY, L"Play Time (MIN:SEC)", 19);
 
     long sec = snap.elapsedMs / 1000;
@@ -468,7 +508,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
         bool sel = (visMode_ == mbtns[i].m);
         fillRectSolid(memDC, br, sel ? kBtnActiveBg : kBtnBg);
         frameRectSolid(memDC, br, sel ? kTextWhite : kBorderBlue);
-        SetTextColor(memDC, sel ? kTextWhite : kTextLavender);
+        SetTextColor(memDC, tint(sel ? kTextWhite : kTextLavender));
         DrawTextW(memDC, mbtns[i].label, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         buttons_.push_back({br, mbtns[i].act});
     }
@@ -477,8 +517,8 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     int specH = std::max(64, (visAreaH - 58) * 48 / 100);
     int velH  = std::max(54, (visAreaH - 58) - specH - 16);
 
-    SetTextColor(memDC, kTextLavender);
-    TextOutW(memDC, specX, visTopY, L"Driver YM2151+PCM8", 18);
+    SetTextColor(memDC, tint(kTextLavender));
+    TextOutW(memDC,specX,visTopY,opna ? L"Driver YM2608 OPNA":L"Driver YM2151+PCM8",18);
     RECT saLblRc{specX + specW - 130, visTopY, specX + specW, visTopY + 13};
     DrawTextW(memDC, L"SPECTRUM ANALYZER", -1, &saLblRc, DT_RIGHT | DT_SINGLELINE);
 
@@ -504,7 +544,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     }
     if (visMode_ == VisMode::Line) {
         int innerW = (specRc.right - specRc.left) - 6;
-        HPEN pen = CreatePen(PS_SOLID, 2, kTextCyan);
+        HPEN pen = CreatePen(PS_SOLID, 2, tint(kTextCyan));
         HPEN old = (HPEN)SelectObject(memDC, pen);
         for (int b = 0; b < 32; ++b) {
             int px = specRc.left + 3 + (b * innerW) / 31;
@@ -520,7 +560,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
         int midY = (specRc.top + specRc.bottom) / 2;
         int amp = (specH / 2) - 4;
         COLORREF colL = (visMode_ == VisMode::Dual) ? RGB(100, 255, 140) : kTextCyan;
-        HPEN penL = CreatePen(PS_SOLID, 1, colL);
+        HPEN penL = CreatePen(PS_SOLID, 1, tint(colL));
         HPEN old = (HPEN)SelectObject(memDC, penL);
         for (int i = 0; i < 256; ++i) {
             int px = specRc.left + 2 + (i * innerW) / 255;
@@ -533,7 +573,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
         DeleteObject(penL);
 
         if (visMode_ == VisMode::Wave) {
-            HPEN penR = CreatePen(PS_SOLID, 1, RGB(220, 140, 255));
+            HPEN penR = CreatePen(PS_SOLID, 1, tint(RGB(220, 140, 255)));
             old = (HPEN)SelectObject(memDC, penR);
             for (int i = 0; i < 256; ++i) {
                 int px = specRc.left + 2 + (i * innerW) / 255;
@@ -548,21 +588,25 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     }
 
     // VELOCITY GRAPHICS (16 tracks)
+    const int voices=opna ? 10:16;
     int velLabelY = specRc.bottom + 4;
-    SetTextColor(memDC, kTextLavender);
-    TextOutW(memDC, specX, velLabelY, L"Tr01", 4);
-    TextOutW(memDC, specX + specW / 2, velLabelY, L"Tr09", 4);
+    SetTextColor(memDC, tint(kTextLavender));
+    TextOutW(memDC, specX, velLabelY, opna ? L"FM 1":L"Tr01", 4);
+    if (opna) {
+        TextOutW(memDC, specX + 6*specW/10, velLabelY, L"SSG", 3);
+        TextOutW(memDC, specX + 9*specW/10, velLabelY, L"AD", 2);
+    } else TextOutW(memDC, specX + specW / 2, velLabelY, L"Tr09", 4);
     RECT vgLblRc{specX + specW - 130, velLabelY, specX + specW, velLabelY + 13};
-    DrawTextW(memDC, L"VELOCITY GRAPHICS", -1, &vgLblRc, DT_RIGHT | DT_SINGLELINE);
+    if (!opna) DrawTextW(memDC, L"VELOCITY GRAPHICS", -1, &vgLblRc, DT_RIGHT | DT_SINGLELINE);
 
     RECT velRc{specX, velLabelY + 13, specX + specW, velLabelY + 13 + velH};
     fillRectSolid(memDC, velRc, kPanelDark);
     frameRectSolid(memDC, velRc, kBorderBlue);
 
     int velInnerW = (velRc.right - velRc.left) - 6;
-    int trColW = std::max(6, velInnerW / 16);
-    for (int t = 0; t < 16; ++t) {
-        int bx0 = velRc.left + 3 + (t * velInnerW) / 16;
+    int trColW = std::max(6, velInnerW / voices);
+    for (int t = 0; t < voices; ++t) {
+        int bx0 = velRc.left + 3 + (t * velInnerW) / voices;
         int bx1 = std::max(bx0 + 3, bx0 + trColW - 3);
         RECT br{bx0, velRc.top + 2, bx1, velRc.bottom - 2};
         drawSegmentedBar(memDC, br, snap.meter[t], snap.meterPeak[t], true);
@@ -571,35 +615,36 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     // Parameter Table below Velocity Graphics (PANPOT / ON-OFF / PROGRAM / KEYCODE)
     int tblY = velRc.bottom + 3;
     SelectObject(memDC, fontSmall_);
-    SetTextColor(memDC, kTextLavender);
+    SetTextColor(memDC, tint(kTextLavender));
     TextOutW(memDC, rightX, tblY,      L"PANPOT",  6);
     TextOutW(memDC, rightX, tblY + 11, L"ON/OFF",  6);
     TextOutW(memDC, rightX, tblY + 22, L"PROGRAM", 7);
     TextOutW(memDC, rightX, tblY + 33, L"KEYCODE", 7);
 
-    for (int t = 0; t < 16; ++t) {
-        int cx = velRc.left + 3 + (t * velInnerW) / 16;
+    for (int t = 0; t < voices; ++t) {
+        int cx = velRc.left + 3 + (t * velInnerW) / voices;
         const auto& tr = snap.track[t];
         wchar_t buf[16];
 
         // PAN
-        SetTextColor(memDC, tr.key_on ? kTextCyan : kTextDim);
+        SetTextColor(memDC, tint(tr.key_on ? kTextCyan : kTextDim));
         const wchar_t* pt = panText(tr.pan);
         TextOutW(memDC, cx, tblY, pt, (int)wcslen(pt));
 
         // ON/OFF
-        SetTextColor(memDC, tr.key_on ? kKeyActive : kTextDim);
+        SetTextColor(memDC, tint(tr.key_on ? kKeyActive : kTextDim));
         TextOutW(memDC, cx, tblY + 11, tr.key_on ? L"ON" : L"--", 2);
 
         // PROGRAM
-        SetTextColor(memDC, kTextWhite);
+        SetTextColor(memDC, tint(kTextWhite));
         swprintf(buf, 16, L"%02d", tr.voice % 100);
         TextOutW(memDC, cx, tblY + 22, buf, (int)wcslen(buf));
 
         // KEYCODE
-        SetTextColor(memDC, tr.key_on ? kKeyActive : kTextLavender);
+        SetTextColor(memDC, tint(tr.key_on ? kKeyActive : kTextLavender));
         int k = (tr.note >= 0) ? tr.note : 0;
-        swprintf(buf, 16, L"%02d", k % 100);
+        if (opna && t>=6 && t<9 && tr.key_on && tr.note<0) wcscpy(buf,L"NS");
+        else swprintf(buf, 16, L"%02d", k % 100);
         TextOutW(memDC, cx, tblY + 33, buf, (int)wcslen(buf));
     }
 
@@ -610,7 +655,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     drawLine(memDC, 0, npY, W, npY, kBorderBlue);
 
     SelectObject(memDC, fontSmall_);
-    SetTextColor(memDC, kTextLavender);
+    SetTextColor(memDC, tint(kTextLavender));
     TextOutW(memDC, 8, npY + 3,  L"NOW PLAYING", 11);
     TextOutW(memDC, 8, npY + 15, L"MUSIC DATA>", 11);
 
@@ -622,7 +667,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
 
     RECT titleRc{92, npY + 4, W - 10, npY + 28};
     SelectObject(memDC, fontTitle_);
-    SetTextColor(memDC, snap.status == PlayStatus::Error ? RGB(255, 100, 100) : kTextWhite);
+    SetTextColor(memDC, tint(snap.status == PlayStatus::Error ? RGB(255, 100, 100) : kTextWhite));
     SIZE tsz{};
     GetTextExtentPoint32W(memDC, displayTitle.c_str(), (int)displayTitle.size(), &tsz);
     int availW = titleRc.right - titleRc.left;
@@ -666,7 +711,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
 
     // Elapsed / Total duration text next to seek bar
     SelectObject(memDC, fontSmall_);
-    SetTextColor(memDC, kTextCyan);
+    SetTextColor(memDC, tint(kTextCyan));
     long eSec = std::max(0L, snap.elapsedMs / 1000L);
     long tSec = std::max(0L, snap.totalDurationMs / 1000L);
     wchar_t durTxt[32];
@@ -687,7 +732,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     RECT plHdr{playlistRc_.left + 1, playlistRc_.top + 1, playlistRc_.right - 1, playlistRc_.top + 18};
     fillRectSolid(memDC, plHdr, RGB(16, 18, 46));
     SelectObject(memDC, fontSmall_);
-    SetTextColor(memDC, kTextCyan);
+    SetTextColor(memDC, tint(kTextCyan));
     wchar_t plHdrTxt[128];
     swprintf(plHdrTxt, 128, L" < Playlist >  %d tracks  (Double-click to play / Auto-next %ls)",
              (int)playlist.size(), autoAdvance ? L"ON" : L"OFF");
@@ -731,14 +776,14 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
         std::wstring fileCol = prefix + entry.displayName;
 
         // Column 1: Filename
-        SetTextColor(memDC, isPlaying ? kTextWhite : (entry.isSpc ? kTextLavender : kTextCyan));
+        SetTextColor(memDC, tint(isPlaying ? kTextWhite : (entry.isSpc ? kTextLavender : kTextCyan)));
         RECT nameRc{rowRc.left + 6, rowRc.top + 1, std::min<int>(rowRc.right - 6, rowRc.left + 6 + nameColW), rowRc.bottom - 1};
         DrawTextW(memDC, fileCol.c_str(), -1, &nameRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // Column 2: Song Title (if space available)
         if (titleColRight > titleColX + 40) {
             std::wstring titleTxt = entry.title;
-            SetTextColor(memDC, isPlaying ? kTextWhite : RGB(215, 222, 255));
+            SetTextColor(memDC, tint(isPlaying ? kTextWhite : RGB(215, 222, 255)));
             RECT titleColRc{titleColX, rowRc.top + 1, titleColRight, rowRc.bottom - 1};
             DrawTextW(memDC, titleTxt.c_str(), -1, &titleColRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
@@ -750,7 +795,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
         } else {
             swprintf(durCol, 16, L"--:--");
         }
-        SetTextColor(memDC, isPlaying ? kTextWhite : (entry.durationSec >= 0 ? kTextCyan : kTextDim));
+        SetTextColor(memDC, tint(isPlaying ? kTextWhite : (entry.durationSec >= 0 ? kTextCyan : kTextDim)));
         RECT timeRc{rowRc.right - timeColW - 6, rowRc.top + 1, rowRc.right - 6, rowRc.bottom - 1};
         DrawTextW(memDC, durCol, -1, &timeRc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
@@ -789,11 +834,16 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
         RECT br{bx, btnY + 4, std::min(W - 6, bx + bw), H - 4};
         fillRectSolid(memDC, br, cbtns[i].active ? kBtnActiveBg : kBtnBg);
         frameRectSolid(memDC, br, cbtns[i].active ? kTextWhite : kBorderBright);
-        SetTextColor(memDC, cbtns[i].active ? kTextWhite : kTextLavender);
+        SetTextColor(memDC, tint(cbtns[i].active ? kTextWhite : kTextLavender));
         DrawTextW(memDC, cbtns[i].label.c_str(), -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         buttons_.push_back({br, cbtns[i].act});
     }
 
+    if (t<1.) {
+        int x=int((W+30)*(snap.opna ? eased:1-eased))-15;
+        drawLine(memDC,x-6,0,x-6,H,RGB(234,103,23));
+        drawLine(memDC,x,0,x,H,RGB(255,220,149),2);
+    }
     // Blit to screen
     BitBlt(hdc, rc.left, rc.top, W, H, memDC, 0, 0, SRCCOPY);
 

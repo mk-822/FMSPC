@@ -19,7 +19,7 @@
 namespace {
 using namespace fm;
 void usage() {
-    std::cout << R"(FMSPC 1.8.3  |  SNES SPC -> X68000 MDX + PDX / YM2151 OPM
+    std::cout << R"(FMSPC 1.9.0  |  SNES SPC -> X68000 MDX + PDX / YM2151 OPM
 
 使い方  FMSPC [オプション] ファイル.spc ... または フォルダ ...
   -o, --out DIR   出力先を指定（既定は実行ファイル横の output）

@@ -2,6 +2,7 @@
 
 #include "fmspc.hpp"
 #include "mdx_mem.h"
+#include "opna.hpp"
 
 #include <array>
 #include <atomic>
@@ -58,6 +59,8 @@ struct VisualSnapshot {
     int partCount = 1;
     int masterVolume = 100;    // 0..100
     bool muted = false;
+    bool opna = false;
+    bool nativeMdx = false;
 
     std::array<MdxTrackState, 16> track{};
     std::array<float, 16> meter{};      // 0..1 smoothed velocity meter
@@ -104,6 +107,7 @@ public:
     void adjustVolume(int delta) { setVolume(masterVol_.load() + delta); }
 
     void toggleMute();
+    bool toggleOpna();
     bool isMuted() const { return muted_.load(); }
 
     void setAutoAdvance(bool enabled) { autoAdvance_.store(enabled); }
@@ -133,6 +137,7 @@ private:
         std::vector<fm::Bytes> parts;
         std::vector<long> partStartMs;
         fm::Bytes pdx;
+        std::unique_ptr<Opna> opna;
         long totalDurationMs = 0;
         bool isSpc = true;
     };
@@ -170,6 +175,8 @@ private:
     LoadedSong loaded_;
     int currentPart_ = 0;
     long partBaseElapsedMs_ = 0;
+    bool preferOpna_ = false;
+    bool useOpna_ = false;
     MdxMemHandle* mdx_ = nullptr;
     bool playbackResetRequested_ = false;
     bool playbackStopRequested_ = false;

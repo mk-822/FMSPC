@@ -203,6 +203,23 @@ class Converter(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout
 
+    def test_looped_high_note_with_noise(self):
+        # At 4.2 kHz the period is not an integer number of BRR samples.
+        # Despite moderate autocorrelation, a persistent narrow peak at
+        # this rate plays near G6 when the SPC pitch is 1523.
+        rng = random.Random(82)
+        samples = [4*math.sin(2*math.pi*i*4200/32000) + 1.3*rng.uniform(-2, 2)
+                   for i in range(8000)]
+        self.file.write_bytes(brr_sample(spc(pitch=1523), samples, loop=0))
+        self.convert("--details", self.file)
+        with (self.out / "tone.csv").open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual((row["type"], row["route"]), ("tone", "FM"))
+        self.assertLess(float(row["periodicity"]), .88)
+        self.assertAlmostEqual(float(row["root_hz"]), 4200, delta=20)
+        note = inspect(self.out / "tone.mdx")[0][1][0]
+        self.assertAlmostEqual(note+14.92-int(row["key_shift"]), 91, delta=.2)
+
     def test_pitch_and_tie(self):
         self.convert("--details", self.file)
         track = inspect(self.out / "tone.mdx")[0]

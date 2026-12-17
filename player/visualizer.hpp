@@ -95,6 +95,9 @@ private:
     int playlistScroll_ = 0;
     int playlistVisibleRows_ = 8;
     int selectedPlaylistIdx_ = -1;
+    bool orangeTarget_ = false;
+    double orange_ = 0, orangeStart_ = 0;
+    ULONGLONG transition_ = 0;
     int marqueeTick_ = 0;
 
     // Interactive hit-test regions computed during render
