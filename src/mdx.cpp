@@ -330,6 +330,33 @@ void buildParts(std::vector<Part>& parts,const Score& score,const Song& song,int
 }
 } // anonymous
 
+// Private player/cache stream. A zero voice offset followed by FM32
+// distinguishes the wide table from the 16-bit MDX file format.
+Bytes encodeDirect(const Song& song) {
+    auto score=arrange(song);
+    const int channels=score[9].empty() ? 9:16;
+    int last=std::max(1,tick(song.duration));
+    Bytes data(song.title.begin(),song.title.end());
+    data.insert(data.end(),{13,10,26});
+    data.insert(data.end(),song.pdxName.begin(),song.pdxName.end());
+    data.insert(data.end(),{0,0,0,'F','M','3','2'});
+    size_t base=data.size();
+    data.resize(base+4*(channels+1));
+    auto offset=[&](int index) {
+        if (data.size()>INT32_MAX) throw std::runtime_error("Player stream too large");
+        uint32_t value=uint32_t(data.size()-base);
+        for (int i=0;i<4;++i) data[base+4*index+i]=uint8_t(value>>(24-8*i));
+    };
+    for (int ch=0;ch<channels;++ch) {
+        offset(ch+1);
+        auto tr=Writer{}.run(score[ch],ch,channels==16,0,last,limits[0]);
+        data.insert(data.end(),tr.begin(),tr.end());
+    }
+    offset(0);
+    for (size_t j=0;j<song.waves.size();++j) voice(data,song.waves[j].patch,int(j));
+    return data;
+}
+
 std::vector<Part> encode(const Song& song) {
     auto score=arrange(song);
     std::vector<Part> out;

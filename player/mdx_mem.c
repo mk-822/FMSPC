@@ -68,33 +68,33 @@ static int parse_mdx_from_memory(MDX_DATA *mdx, const unsigned char *src, int le
         strcat(mdx->pdx_name, ".pdx");
     }
 
-    // Base pointer and voice data offset
+    // Standard MDX uses 16-bit offsets. Direct SPC playback and its
+    // private Android cache use a marked, big-endian 32-bit table.
     ptr++;
-    if (ptr + 4 > len) return FLAG_FALSE;
+    int wide = len - ptr >= 6 && memcmp(buf + ptr, "\0\0FM32", 6) == 0;
+    if (wide) ptr += 6;
+    int width = wide ? 4 : 2;
     mdx->base_pointer = ptr;
-    mdx->voice_data_offset =
-        ((unsigned int)buf[ptr] << 8) + (unsigned int)buf[ptr + 1] + mdx->base_pointer;
-    if (mdx->voice_data_offset > mdx->length) return FLAG_FALSE;
-
-    // MML data offsets
-    mdx->mml_data_offset[0] =
-        ((unsigned int)buf[ptr + 2] << 8) + (unsigned int)buf[ptr + 3] + mdx->base_pointer;
-    if (mdx->mml_data_offset[0] >= mdx->length) return FLAG_FALSE;
-
-    if (buf[mdx->mml_data_offset[0]] == MDX_SET_PCM8_MODE) {
-        mdx->ispcm8mode = 1;
-        mdx->tracks = 16;
-    } else {
-        mdx->ispcm8mode = 0;
-        mdx->tracks = 9;
-    }
-
-    if (ptr + 2 + mdx->tracks * 2 > len) return FLAG_FALSE;
-    for (i = 0; i < mdx->tracks; i++) {
-        mdx->mml_data_offset[i] =
-            ((unsigned int)buf[ptr + i * 2 + 2] << 8) +
-            (unsigned int)buf[ptr + i * 2 + 3] + mdx->base_pointer;
-        if (mdx->mml_data_offset[i] > mdx->length) return FLAG_FALSE;
+    mdx->tracks = 9;
+    for (i = 0; i <= mdx->tracks; ++i) {
+        if (len - ptr < width) return FLAG_FALSE;
+        uint32_t offset = 0;
+        for (int j = 0; j < width; ++j) offset = (offset << 8) | buf[ptr++];
+        if (offset > (uint32_t)(len - mdx->base_pointer)) return FLAG_FALSE;
+        int position = mdx->base_pointer + (int)offset;
+        if (i == 0) {
+            mdx->voice_data_offset = position;
+            continue;
+        }
+        if (position >= len) return FLAG_FALSE;
+        if (i == 1) {
+            mdx->ispcm8mode = buf[position] == MDX_SET_PCM8_MODE;
+            mdx->tracks = mdx->ispcm8mode ? 16 : 9;
+        }
+        if (wide && (offset < (uint32_t)(4*(mdx->tracks+1)) ||
+                     position >= mdx->voice_data_offset ||
+                     (i > 1 && position <= mdx->mml_data_offset[i-2]))) return FLAG_FALSE;
+        mdx->mml_data_offset[i-1] = position;
     }
 
     mdx->is_use_pcm8 = FLAG_TRUE;

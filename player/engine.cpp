@@ -628,17 +628,9 @@ void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode
             fm::preparePcm(song, source, opt);
             if (requestId_.load() != reqId || quit_.load()) return;
 
-            auto parts = fm::encode(song);
+            result.parts.push_back(fm::encodeDirect(song));
             if (requestId_.load() != reqId || quit_.load()) return;
-
-            if (parts.empty()) {
-                throw std::runtime_error("Encoded MDX has no data");
-            }
-
-            for (auto& p : parts) {
-                result.parts.push_back(std::move(p.mdx));
-                result.partStartMs.push_back(static_cast<long>(std::lround(p.first * fm::tickMs)));
-            }
+            result.partStartMs.push_back(0);
             result.pdx = std::move(song.pdx);
             result.totalDurationMs = song.duration;
 
@@ -646,9 +638,6 @@ void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode
             sub << L"SPC->MDX | " << song.waves.size() << L" voices | "
                 << song.noteCount << L" notes | "
                 << (result.pdx.empty() ? L"FM-8ch" : L"FM+PCM8");
-            if (result.parts.size() > 1) {
-                sub << L" | " << result.parts.size() << L" parts";
-            }
             result.subtitle = sub.str();
         } else {
             result.isSpc = false;

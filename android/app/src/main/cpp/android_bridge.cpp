@@ -503,28 +503,18 @@ Java_com_fmspc_player_NativeBridge_nativeConvertAndLoadSpc(
         auto song = fm::trace(source, opt);
         fm::fit(song);
         fm::preparePcm(song, source, opt);
-        auto parts = fm::encode(song);
-        if (parts.empty()) {
-            return buildLoadResult(env, false, "Encoded MDX has no data", "", "", 0, nullptr, nullptr, nullptr);
-        }
-
         LoadedSong loaded;
         loaded.isSpc = true;
         loaded.rawTitle = (song.title == "FMSPC") ? "" : song.title;
         loaded.totalDurationMs = song.duration;
-        for (auto& p : parts) {
-            loaded.parts.push_back(std::move(p.mdx));
-            loaded.partStartMs.push_back(static_cast<int64_t>(std::lround(p.first * fm::tickMs)));
-        }
+        loaded.parts.push_back(fm::encodeDirect(song));
+        loaded.partStartMs.push_back(0);
         loaded.pdx = std::move(song.pdx);
 
         std::ostringstream sub;
         sub << "SPC->MDX | " << song.waves.size() << " voices | "
             << song.noteCount << " notes | "
             << (loaded.pdx.empty() ? "FM-8ch" : "FM+PCM8");
-        if (loaded.parts.size() > 1) {
-            sub << " | " << loaded.parts.size() << " parts";
-        }
         loaded.subtitle = sub.str();
 
         // Keep copies for return value (to save to Android cache) before moving into player

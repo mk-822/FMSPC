@@ -116,6 +116,7 @@ Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise);
 void fit(Song&, FitMode mode=FitMode::Auto);
 void searchOpm(Wave&, double hz, bool halfRate, FitMode mode);
 void preparePcm(Song&, const Bytes&, const Options&);
+Bytes encodeDirect(const Song&);
 std::vector<Part> encode(const Song&);
 std::string opm(const Song&);
 std::string report(const Song&);

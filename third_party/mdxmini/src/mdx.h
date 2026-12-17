@@ -144,7 +144,7 @@ typedef struct _MDX_DATA {
 
   int  tempo;             /* Timer B's value */
   long total_count;       /* total steps */
-  long elapsed_time;      /* mili-second */
+  long long elapsed_time; /* microseconds, including tracks over 35 minutes */
 
   TRACK_WORK track[MDX_MAX_TRACK_NUMBER];
 
