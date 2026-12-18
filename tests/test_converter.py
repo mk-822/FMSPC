@@ -203,6 +203,136 @@ class Converter(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout
 
+    def test_sampled_minor_third(self):
+        # Two close lines with separate, slightly detuned overtones.
+        samples = [sum(a*math.sin(2*math.pi*f*t/32000)
+                       for a, f in [(3.7, 1870), (1.45, 1574), (.7, 3758), (.6, 3742)])
+                   for t in range(16000)]
+        self.file.write_bytes(brr_sample(spc(pitch=1143), samples, loop=0))
+        self.convert("--details", self.file)
+        with (self.out / "tone.csv").open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual((row["type"], row["route"]), ("tone", "FM"))
+        self.assertAlmostEqual(float(row["root_hz"]), 313, delta=2)
+        if RENDER:
+            subprocess.run([str(RENDER), "out/tone.mdx", "third.wav"], cwd=self.root, check=True)
+            with wave.open(str(self.root / "third.wav")) as f:
+                f.setpos(4410)
+                values = array("h", f.readframes(11025))[::2]
+            for hz in (439, 522):
+                phase = 2*math.pi*hz/44100
+                step = complex(math.cos(phase), math.sin(phase))
+                value = 0j
+                for sample in values:
+                    value = value*step+sample
+                self.assertGreater(abs(value), .06*math.sqrt(len(values)*sum(x*x for x in values)))
+
+    def test_bright_snare_with_low_resonance(self):
+        rng = random.Random(33)
+        samples = [(rng.uniform(-5, 5)+1.2*math.sin(2*math.pi*345*t/32000))*math.exp(-t/3900)
+                   for t in range(6400)]
+        self.file.write_bytes(brr_sample(spc(pitch=4096), samples))
+        self.convert("--details", self.file)
+        with (self.out / "tone.csv").open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual((row["type"], row["route"]), ("snare", "PCM-snare"))
+        self.assertTrue(inspect(self.out / "tone.mdx")[8][1])
+
+    def test_inharmonic_attack_with_clear_loop(self):
+        # A noisy partial competes with the note at first, then recedes.
+        rng = random.Random(20)
+        samples = [3.8*math.sin(2*math.pi*1305*t/32000)
+                   + (2.6 if t < 4096 else 1.2)*math.sin(2*math.pi*4920*t/32000)
+                   + rng.uniform(-.6, .6) for t in range(16000)]
+        self.file.write_bytes(brr_sample(spc(pitch=1461), samples, loop=4096))
+        self.convert("--details", self.file)
+        with (self.out / "tone.csv").open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual((row["type"], row["route"]), ("tone", "FM"))
+        self.assertAlmostEqual(float(row["root_hz"]), 1305, delta=1)
+        note = inspect(self.out / "tone.mdx")[0][1][0]
+        self.assertAlmostEqual(note+14.92-int(row["key_shift"]), 70, delta=.15)
+
+    def test_stretched_bell_partials(self):
+        partials = [(2.8, 1510), (1.6, 6213), (.9, 4492), (.9, 6167), (.7, 3054)]
+        x = [sum(a*math.sin(2*math.pi*t*f/32000) for a,f in partials) for t in range(16000)]
+        self.file.write_bytes(brr_sample(spc(pitch=792), x, loop=0))
+        self.convert("--details", self.file)
+        with (self.out / "tone.csv").open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual((row["type"], row["route"]), ("tone", "FM"))
+        self.assertAlmostEqual(float(row["root_hz"]), 1510, delta=3)
+        self.assertGreater(int(row["auditions"]), 300)
+        self.assertAlmostEqual(inspect(self.out / "tone.mdx")[0][1][0]+14.92, 62, delta=.15)
+
+    def test_low_resonances_use_spectral_search(self):
+        rng = random.Random(45)
+        partials = [(1.8, 317), (1.8, 568), (1.5, 489), (.7, 358), (.8, 1665), (.7, 375)]
+        x = [rng.uniform(-2.7, 2.7)+sum(a*math.sin(2*math.pi*t*f/32000) for a,f in partials)
+             for t in range(16000)]
+        self.file.write_bytes(brr_sample(spc(pitch=1241), x, loop=0))
+        self.convert("--details", "--fm-only", self.file)
+        with (self.out / "tone.csv").open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual((row["type"], row["route"]), ("spectrum", "FM"))
+        self.assertGreater(int(row["auditions"]), 500)
+        self.assertGreater(float(row["fit_score"]), float(row["reference_score"]))
+        self.assertTrue(all(row[f"alg{i}_score"] for i in range(8)))
+
+    def test_noise_blend_preserves_resolved_pitch(self):
+        weights = []
+        for level in (0, 2, 3, 4, 5):
+            rng = random.Random(12)
+            x = [3*math.sin(2*math.pi*t/64) + level*rng.uniform(-1, 1)
+                 for t in range(16000)]
+            self.file.write_bytes(brr_sample(spc(pitch=4096), x, loop=0))
+            self.convert("--details", "--force", "--fm-only", self.file)
+            with (self.out / "tone.csv").open() as f:
+                row = next(csv.DictReader(f))
+            weights.append(float(row["harmonic_weight"]))
+            self.assertAlmostEqual(float(row["root_hz"]), 500, delta=2)
+            key = inspect(self.out / "tone.mdx")[0][1][0]+14.92-int(row["key_shift"])
+            self.assertAlmostEqual(440*2**((key-69)/12), 500, delta=3)
+        self.assertTrue(all(0 < b < a < 1 for a,b in zip(weights, weights[1:])))
+        self.assertGreater(weights[0]-weights[-1], .6)
+
+    def test_inharmonic_bell_loop(self):
+        # A bright partial at 25/3 of the main line disrupts lag selection.
+        samples = [5*math.sin(2*math.pi*i*3/176)+1.7*math.sin(2*math.pi*i*25/176)
+                   for i in range(176)]
+        self.file.write_bytes(brr_sample(spc(pitch=5249), samples, loop=0))
+        self.convert("--details", self.file)
+        with (self.out / "tone.csv").open() as f:
+            row = next(csv.DictReader(f))
+        self.assertEqual((row["type"], row["route"]), ("tone", "FM"))
+        self.assertAlmostEqual(float(row["root_hz"]), 32000*3/176, delta=1)
+        note = inspect(self.out / "tone.mdx")[0][1][0]
+        self.assertAlmostEqual(note+14.92-int(row["key_shift"]), 77, delta=.2)
+
+        self.assertGreater(int(row["auditions"]), 500)
+        self.assertGreater(float(row["fit_score"]), float(row["reference_score"])+.01)
+        if RENDER:
+            subprocess.run([str(RENDER), "out/tone.mdx", "bell.wav"], cwd=self.root, check=True)
+            with wave.open(str(self.root / "bell.wav")) as f:
+                f.setpos(2000)
+                values = array("h", f.readframes(4410))[::2]
+
+            def amplitude(hz):
+                phase = 2*math.pi*hz/44100
+                step = complex(math.cos(phase), math.sin(phase))
+                value = 0j
+                for sample in values:
+                    value = value*step+sample
+                return abs(value)
+
+            # The high line should be audible, weaker than F5, and resolved
+            # from either neighbouring integer harmonic.
+            fundamental = amplitude(699)
+            high = max(amplitude(hz) for hz in range(5680, 5970, 4))
+            self.assertGreater(high, .12*fundamental)
+            self.assertLess(high, .55*fundamental)
+            self.assertGreater(high, 3*max(amplitude(699*h) for h in (8, 9)))
+
     def test_looped_high_note_with_noise(self):
         # At 4.2 kHz the period is not an integer number of BRR samples.
         # Despite moderate autocorrelation, a persistent narrow peak at
@@ -467,7 +597,7 @@ class Converter(unittest.TestCase):
                     variance = sum((v-mean)**2 for v in brightness)/len(brightness)
                     self.assertLess(math.sqrt(variance), .55)
 
-    def test_cymbal_legacy_and_short_fallback(self):
+    def test_cymbal_legacy_and_short_search(self):
         for length, mode in [(2560, "legacy"), (320, "auto")]:
             rng = random.Random(137)
             x = [rng.uniform(-4, 4) for _ in range(length+1)]
@@ -476,8 +606,13 @@ class Converter(unittest.TestCase):
             self.convert("--details", "--force", "--fit", mode, self.file)
             with (self.out / "tone.csv").open() as f:
                 row = next(csv.DictReader(f))
-            self.assertEqual((row["type"], row["auditions"]), ("metal", "0"))
-            self.assertIn("CH: 192 7 4", (self.out / "tone.opm").read_text())
+            self.assertEqual(row["type"], "metal")
+            if mode == "legacy":
+                self.assertEqual(row["auditions"], "0")
+                self.assertIn("CH: 192 7 4", (self.out / "tone.opm").read_text())
+            else:
+                self.assertGreater(int(row["auditions"]), 300)
+                self.assertLess(float(row["harmonic_weight"]), .2)
 
     def test_slap_bass_strike_and_register(self):
         # A 62.5 Hz loop, with an optional short high partial before the loop.

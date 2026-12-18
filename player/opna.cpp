@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <random>
+#include "fft.hpp"
 
 namespace player {
 namespace {
@@ -110,6 +112,22 @@ struct Opna::Impl : ymfm::ymfm_interface {
     Impl(fm::Song&& s,const fm::IsolatedSamples& raw):song(std::move(s)),samples(raw.size()),chip(*this) {
         chip.set_fidelity(ymfm::OPN_FIDELITY_MIN);
         for (auto& w:song.waves) multiples.push_back(squareMultiple(w));
+        // Give each sample a stable preference based on its register in
+        // this song. A low square's exposed odd harmonics can overwhelm
+        // bass lines. Reserve SSG for them only on unavoidable overflow.
+        std::vector<std::vector<double>> keys(song.waves.size());
+        for (const auto& track:song.tracks) for (const auto& n:track) {
+            if (n.points.empty()) continue;
+            keys[n.wave].push_back(song.waves[n.wave].root*multiples[n.wave]*
+                                   n.points[n.points.size()/3].pitch/4096.);
+        }
+        std::vector<double> preference(song.waves.size());
+        for (size_t i=0;i<keys.size();++i) if (!keys[i].empty()) {
+            auto& k=keys[i];
+            std::sort(k.begin(),k.end());
+            double hz=k[k.size()/5];
+            preference[i]=std::clamp((hz-120.)/125.,0.,1.);
+        }
         std::vector<Event> events;
         std::vector<double> peaks;
         for (int ch=0;ch<8;++ch) for (const auto& n:song.tracks[ch]) {
@@ -131,6 +149,7 @@ struct Opna::Impl : ymfm::ymfm_interface {
             // On unavoidable overflow prefer a hat/crash over a drum
             // whose identity depends on the pitch of its body.
             if (noiseDrum(w) && w.kind=="metal") fit=-.25;
+            if (fit>=0) fit=fit*preference[n.wave]-.65*(1-preference[n.wave]);
             events.push_back({&n,n.start,n.end(),peak,fit,rank,ch});
         }
         if (!peaks.empty()) {
@@ -155,6 +174,14 @@ struct Opna::Impl : ymfm::ymfm_interface {
         }
         thinChords(notes);
         route(notes);
+        // Only audition voices that really use an OPNA FM lane.
+        std::vector<bool> done(song.waves.size());
+        for (int i=0;i<ssg;++i) for (auto& e:lanes[i]) {
+            int id=e.note->wave;
+            if (done[id]) continue;
+            done[id]=true;
+            adaptNoise(song.waves[id],keys[id]);
+        }
     }
 
     // A seventh copy of the same soft FM patch stands out distinctly
@@ -351,6 +378,116 @@ struct Opna::Impl : ymfm::ymfm_interface {
             }
         }
     }
+    // YM2608 has no DT2. Rounding ratios can turn an OPM noise patch
+    // into a stable comb. Measure the actual chip, including its feedback,
+    // rather than approximating its noise spectrum from the OPM registers.
+    void adaptNoise(fm::Wave& w,const std::vector<double>& keys) {
+        if (w.strikeAudio.size()<512 || keys.empty()) return;
+        using Bands=std::array<double,7>;
+        auto profile=[](const auto& sample,double hz) {
+            std::array<std::complex<double>,512> bins;
+            for (int j=0;j<512;++j) bins[j]=sample(j)*(.5-.5*std::cos(2*fm::pi*j/511));
+            fm::fft(bins.data(),512);
+            Bands b{};
+            double sum=0;
+            for (int j=1;j<256;++j) {
+                double power=std::norm(bins[j]);
+                int k=std::clamp(int(std::floor(std::log2(j*hz/512/500.)))+1,0,5);
+                b[k]+=power;
+                b[6]=std::max(b[6],power);
+                sum+=power;
+            }
+            for (auto& v:b) v=std::sqrt(v/std::max(1.,sum));
+            return b;
+        };
+        int start=std::min(768,int(w.strikeAudio.size())-512);
+        auto target=profile([&](int j){return w.strikeAudio[start+j];},32000.);
+        double noise=(1-w.pitchTrust)*(1-w.harmonicWeight)*(1-target[6])*(1-target[0]*target[0]-target[1]*target[1]);
+        if (noise<.15) return;
+        auto loss=[&](const fm::Patch& p) {
+            double total=0;
+            for (double hz:{keys[keys.size()/4],keys[keys.size()*3/4]}) {
+                chip.reset();
+                reg(0x29,0x80);
+                reg(0xb0,p.feedback*8+p.algorithm);
+                reg(0xb4,0xc0);
+                hz=w.playbackHz(hz);
+                frequency(0,hz,p);
+                for (int i=0;i<4;++i) {
+                    setup(i*4,p.op[i]);
+                    reg(0x40+i*4,std::min(127,p.op[i].level+(p.carrier(i) ? 8:0)));
+                }
+                reg(0x28,0xf0);
+                std::array<ymfm::ym2608::output_data,3072> data;
+                for (int t=0;t<3;++t) {
+                    chip.generate(data.data(),int(data.size()));
+                    if (t==1) continue;
+                    double power=0;
+                    auto b=profile([&](int j) {
+                        double x=data[1536+3*j].data[0];
+                        power+=x*x;
+                        return x;
+                    },chipRate/3.);
+                    for (int k=0;k<6;++k) total+=std::pow(b[k]-target[k],2);
+                    total+=8*std::max(0.,b[6]-std::min(.20,target[6]));
+                    // Several evenly spaced lines can sound pitched even
+                    // when none dominates. Penalize repeated waveform cycles.
+                    std::array<std::complex<double>,2048> corr{};
+                    for (int j=0;j<1024;++j) corr[j]=data[j*3].data[0];
+                    fm::fft(corr.data(),2048);
+                    for (auto& v:corr) v=std::norm(v);
+                    fm::fft(corr.data(),2048);
+                    double periodic=0;
+                    for (int lag=16;lag<512;++lag)
+                        periodic=std::max(periodic,std::abs(corr[lag].real())/
+                                                  std::max(1.,corr[0].real()));
+                    total+=7*std::max(0.,periodic-.18);
+                    total+=std::max(0.,1-power/(512*100.*100.));
+                }
+            }
+            return total;
+        };
+        auto best=w.patch;
+        double score=loss(best);
+        std::minstd_rand rng(2608);
+        for (int n=0;n<48;++n) {
+            fm::Patch p;
+            p.algorithm=n%4;
+            p.feedback=7;
+            for (int i=0;i<3;++i) {
+                p.op[i].mul=1+rng()%15;
+                p.op[i].dt1=rng()%8;
+                p.op[i].level=i ? 8+rng()%27 : rng()%12;
+                p.op[i].release=2;
+            }
+            p.op[3]=w.patch.mainCarrier();
+            p.op[3].mul=1+rng()%15;
+            p.op[3].level=0;
+            p.op[3].dt2=0;
+            double cost=loss(p)+2*(1-noise);
+            if (cost<score) {score=cost; best=p;}
+        }
+        w.patch=best;
+    }
+
+    void frequency(int port,double hz,const fm::Patch& patch) {
+        double fnum=hz*std::exp2(patch.keyShift/12.)*144*2097152/clockHz;
+        int block=0;
+        while (fnum>2047 && block<7) {fnum*=.5; ++block;}
+        int f=std::clamp(int(fnum+.5),1,2047);
+        reg(0xa4+port,block*8+(f>>8)); reg(0xa0+port,f);
+    }
+    void setup(int addr,const fm::Operator& o) {
+        constexpr double ratio[]={1,1.4142,1.5708,1.7300};
+        int mul=o.mul;
+        if (o.dt2) mul=std::min(15,int(std::round((mul ? mul:.5)*ratio[o.dt2])));
+        reg(0x30+addr,o.dt1*16+mul);
+        reg(0x50+addr,o.keyScale*64+o.attack);
+        reg(0x60+addr,o.decay);
+        reg(0x70+addr,o.sustain);
+        reg(0x80+addr,o.sl*16+o.release);
+    }
+
     static int key(int ch) { return ch<3 ? ch:ch+1; }
     void release(int ch) {
         if (ch<ssg) reg(0x28,key(ch));
@@ -371,7 +508,7 @@ struct Opna::Impl : ymfm::ymfm_interface {
         auto point=note.points[j];
         double hz=std::max(1.,w.root*point.pitch/4096.);
         if (ch>=ssg && ch<adpcm && !noiseDrum(w)) hz*=multiples[note.wave];
-        if (w.kind=="metal") hz=std::clamp(hz,90.,260.);
+        hz=w.playbackHz(hz);
         int pan=(point.pan&1 ? 128:0)|(point.pan&2 ? 64:0);
         int lo=std::max(0,j-3),hi=std::min(int(note.points.size()),j+4);
         double sum=0;
@@ -430,27 +567,12 @@ struct Opna::Impl : ymfm::ymfm_interface {
             if (onset) reg(0xb0+port,patch.feedback*8+patch.algorithm);
             reg(0xb4+port,pan);
             // OPN phase increment is FNUM * 2^(BLOCK-1) at clock/144.
-            double fnum=hz*std::exp2(patch.keyShift/12.)*144*2097152/clockHz;
-            int block=0;
-            while (fnum>2047 && block<7) {fnum*=.5; ++block;}
-            int f=std::clamp(int(fnum+.5),1,2047);
-            reg(0xa4+port,block*8+(f>>8)); reg(0xa0+port,f);
+            frequency(port,hz,patch);
             double level=fm::tl(std::max(.00001,rms/2896))+patch.trim;
             for (int i=0;i<4;++i) {
                 auto& o=patch.op[i];
                 int addr=port+4*i;
-                if (onset) {
-                    // OPNA has DT1 only. Approximate OPM DT2 on modulators.
-                    constexpr double ratio[]={1,1.4142,1.5708,1.7300};
-                    int mul=o.mul;
-                    if (!patch.carrier(i) && o.dt2)
-                        mul=std::min(15,int(std::round((mul ? mul:.5)*ratio[o.dt2])));
-                    reg(0x30+addr,o.dt1*16+mul);
-                    reg(0x50+addr,o.keyScale*64+o.attack);
-                    reg(0x60+addr,o.decay);
-                    reg(0x70+addr,o.sustain);
-                    reg(0x80+addr,o.sl*16+o.release);
-                }
+                if (onset) setup(addr,o);
                 if (patch.carrier(i)) {
                     double age=j*fm::stepMs;
                     double decay=std::min(4.*o.sl,16*age/(130*std::exp2((14-o.decay)*.5)));

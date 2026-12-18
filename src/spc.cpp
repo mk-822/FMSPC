@@ -124,9 +124,9 @@ struct Capture {
             // Keep one long strike per instrument, including the loop and
             // S-DSP interpolation. Classification is finalized after trace.
             size_t length=std::min(strike.size(),samples.size()*32*stepMs);
-            if (length>w.cymbalAudio.size()) {
-                w.cymbalAudio.assign(strike.begin(),strike.begin()+length);
-                w.cymbalPitch=samples[samples.size()/3].pitch;
+            if (length>w.strikeAudio.size()) {
+                w.strikeAudio.assign(strike.begin(),strike.begin()+length);
+                w.strikePitch=samples[samples.size()/3].pitch;
             }
             ++song.noteCount;
             song.tracks[ch].push_back(std::move(note));
@@ -217,9 +217,8 @@ Song trace(const Bytes& b, const Options& opt) {
             points.push_back({uint16_t(pitch),uint8_t(pan),float(power)});
             const auto& wave=song.waves[c.note.wave];
             constexpr int limit=192*32;
-            if (opt.fitMode!=FitMode::Legacy && wave.cymbalAudio.size()<limit &&
-                c.strike.size()<limit && (wave.kind=="metal" || wave.kind=="snare" ||
-                (wave.kind=="tone" && !wave.looped && wave.periodicity<.87))) {
+            if (opt.fitMode!=FitMode::Legacy && wave.strikeAudio.size()<limit &&
+                c.strike.size()<limit) {
                 for (int j=0;j<n;++j) c.strike.push_back(v.recent[(v.cursor+j)&63]);
             }
             if (c.trackEnvelope) {

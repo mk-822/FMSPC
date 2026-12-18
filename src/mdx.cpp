@@ -70,18 +70,18 @@ Score arrange(const Song& song) {
             }
             // Smooth the wash between hits. Preserve fast attacks and let
             // the OPM release take over at key-off without a final TL step.
-            bool metal=w.kind=="metal" && note.slot<0;
+            double wash=note.slot<0 ? w.wash() : 0;
             double ring=0;
             double halfLife=w.patch.mainCarrier().release>=8 ? 21.:85.;
-            double ringDecay=metal ? std::exp2(-tickMs/halfLife) : 0;
+            double ringDecay=std::exp2(-tickMs/halfLife);
             double peak=128;
             for (int k=first;k<last;++k) {
                 double age=(k-first+.5)*tickMs;
                 int j=std::min(n-1,int(age/stepMs));
                 auto& pt=note.points[j];
                 double hz=w.root*pt.pitch/4096.;
-                if (metal) hz=std::clamp(hz,90.,260.);
-                if (w.kind=="kick") hz*=1+.8*std::exp(-age/12.);
+                hz=w.playbackHz(hz);
+                if (w.kind=="kick" && !w.auditions) hz*=1+.8*std::exp(-age/12.);
                 // The ensemble's attack settles slightly below its final pitch.
                 if (w.kind=="hit" && note.slot<0)
                     hz*=1-.02*std::max(0.,1-age/85.);
@@ -91,9 +91,9 @@ Score arrange(const Song& song) {
                 int radius=std::clamp(int(700/hz),3,14);
                 int lo=std::max(0,j-radius), hi=std::min(n,j+radius+1);
                 double rms=std::sqrt((energy[hi]-energy[lo])/(hi-lo));
-                if (metal) {
+                if (wash>0) {
                     ring=std::max(rms,ring*ringDecay);
-                    rms=ring;
+                    rms+=wash*(ring-rms);
                 }
                 if (pt.pan!=3) rms*=1.41421356;
                 if (song.fade)
@@ -372,7 +372,7 @@ std::string opm(const Song& song) {
     for (size_t id=0; id<song.waves.size(); ++id) {
         auto& w=song.waves[id];
         auto& p=w.patch;
-        s<<"\r\n@: "<<id<<" SRC"<<w.src<<" "<<w.kind<<"\r\n"
+        s<<"\r\n@: "<<id<<" SRC"<<w.src<<" "<<w.fmType()<<"\r\n"
          <<"LFO: 0 0 0 0 0\r\nCH: 192 "<<p.feedback<<' '<<p.algorithm<<" 0 0 120 0\r\n";
         const char* name[]={"M1","M2","C1","C2"};
         for (int j:{0,2,1,3}) {

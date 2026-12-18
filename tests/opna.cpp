@@ -27,6 +27,45 @@ int main() {
     fm::IsolatedSamples raw(1);
     for (int i=0;i<16000;++i)
         raw[0].push_back(short(20000*std::sin(2*fm::pi*440*i/32000)));
+    {
+        fm::Song song;
+        song.duration=500;
+        add(song,0,0,"FM",true);
+        song.waves[0].root=82.4;
+        player::Opna op(std::move(song),raw);
+        op.seek(100);
+        assert(op.state().track[0].key_on && !op.state().track[6].key_on);
+    }
+    {
+        // A noisy strike with a periodic FM fallback should not ring as
+        // a sustained pitch when the SSG lanes are unused.
+        fm::Song song;
+        song.duration=500;
+        add(song,0,0,"FM");
+        auto& w=song.waves[0];
+        w.kind="metal";
+        w.root=220;
+        w.periodicity=0;
+        w.patch.op[3].dt2=2;
+        uint32_t x=1;
+        for (int j=0;j<4096;++j) {
+            x=x*1664525+1013904223;
+            w.strikeAudio.push_back(short(x>>16));
+        }
+        player::Opna op(std::move(song),raw);
+        short out[44100]{};
+        op.render(out,22050);
+        assert(op.state().track[0].key_on && !op.state().track[6].key_on);
+        double energy=0,peak=0;
+        for (int i=3000;i<12000;++i) energy+=double(out[2*i])*out[2*i];
+        for (int lag=16;lag<400;++lag) {
+            double dot=0;
+            for (int i=3000;i<12000;++i) dot+=double(out[2*i])*out[2*(i+lag)];
+            peak=std::max(peak,std::abs(dot));
+        }
+        std::fprintf(stderr,"OPNA FM noise correlation %.3f\n",peak/energy);
+        assert(energy>1e6 && peak<.4*energy);
+    }
     for (int lane:{0,6,9}) {
         fm::Song s;
         s.duration=500;

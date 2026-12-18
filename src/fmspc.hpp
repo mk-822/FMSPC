@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -39,30 +40,47 @@ struct HitCandidate {
     double root = 0, strength = 0;
     Spectrum spectrum{};
 };
+struct Partial {
+    double ratio=0, amplitude=0; // relative to root Hz and total RMS
+};
 struct Wave {
     int src = 0, start = 0, loop = 0, noise = -1;
     bool looped = false;
     double root = 0, periodicity = 0, brightness = 0, onset = 0;
+    int thirdDetune = 0; // signed upper harmonic of a sampled third
     int strikeHarmonic = 0;
     std::vector<double> strikeSamples;
     // Isolated S-DSP output before panning, at 32 kHz.
-    std::vector<short> cymbalAudio;
-    int cymbalPitch=0;
+    std::vector<short> strikeAudio;
+    int strikePitch=0;
     double guitarRoot = 0;
     double match = 0;
     Spectrum spectrum{};
     HitCandidate hit;
     std::array<Spectrum,3> stages{};
+    std::array<Partial,3> offGrid{};
     double stageRoot=0;
-    double referenceScore=0, fitScore=0;
+    double referenceScore=0, fitScore=0, harmonicWeight=0;
     std::array<double,8> algorithmScores{};
     int auditions=0;
     std::string kind;
-    Patch patch;
+    Patch patch, noiseSeed;
+    double pitchTrust=0, noiseRoot=0;
+    double wash() const {
+        if (!harmonicWeight) return kind=="metal" ? 1. : 0.;
+        return (1-pitchTrust)*std::clamp((brightness-.55)/.45,0.,1.);
+    }
+    double playbackHz(double hz) const {
+        return hz+wash()*(std::clamp(hz,90.,260.)-hz);
+    }
     int count = 0;
     uint64_t hash = 0;
     std::string route = "FM";
     int firstSlot = -1, slots = 0;
+    std::string fmType() const {
+        if (auditions && (kind=="kick" || kind=="snare")) return "spectrum";
+        return kind;
+    }
 };
 struct Point {
     uint16_t pitch;
@@ -114,6 +132,9 @@ bool usedAsVoice(const Song&, int id);
 bool usedAsCymbal(const Song&, int id);
 Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise);
 void fit(Song&, FitMode mode=FitMode::Auto);
+Patch guitarPatch();
+Patch slapPatch(int harmonic);
+Patch percussionPatch(const Wave&, bool kick, double duration);
 void searchOpm(Wave&, double hz, bool halfRate, FitMode mode);
 // Windows OPNA playback optionally needs the isolated 32 kHz signals
 // before downsampling and encoding the X68000 PDX.

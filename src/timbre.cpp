@@ -72,6 +72,7 @@ std::array<double,N> project(Samples& a,double root,int first=1) {
 }
 struct Frame {
     double root=0, confidence=0, brightness=0, rms=0;
+    int third=0, detune=0;
     Spectrum spectrum{};
 };
 Frame measure(const Samples& in, int begin, int len) {
@@ -120,6 +121,90 @@ Frame measure(const Samples& in, int begin, int len) {
     f.confidence*=std::clamp(coherent*2,0.,1.);
     normalize(f.spectrum);
     return f;
+}
+
+// Bell-like samples can have loud inharmonic partials. A lag that aligns
+// several partials can miss the actual note. Only rescue a dominant line
+// that persists from the attack through the loop.
+Frame dominantLoopTone(const Samples& x,int first) {
+    constexpr int size=4096;
+    Frame result;
+    if (int(x.size())-first<2*size) return {};
+    for (int start:{first,int(x.size())-size}) {
+        std::array<std::complex<double>,size> bins;
+        for (int i=0;i<size;++i)
+            bins[i]=x[start+i]*(.5-.5*std::cos(2*pi*i/(size-1)));
+        fft(bins.data(),size);
+        double total=0;
+        int peak=1;
+        for (int i=1;i<size/2;++i) {
+            total+=std::norm(bins[i]);
+            if (std::norm(bins[i])>std::norm(bins[peak])) peak=i;
+        }
+        if (total<1) return {};
+        // Three-bin frequency interpolation for a Hann window.
+        auto line=[&](int i) {
+            double l=std::abs(bins[i-1]), c=std::abs(bins[i]), r=std::abs(bins[i+1]);
+            return std::pair{(i+2*(r-l)/(l+2*c+r))*32000./size,(l*l+c*c+r*r)/total};
+        };
+        auto [hz,power]=line(peak);
+        if (hz<150 || hz>=3000) return {};
+        // Two notes recorded together a third apart can have poor lag
+        // correlation. Preserve both peaks on a virtual 4:5 or 5:6 grid.
+        int third=0;
+        if (hz>=600 && power>=.40) {
+            for (int h:{5,6}) {
+                int center=int(std::round(hz*(h-1)/h*size/32000));
+                int span=std::max(2,int(std::ceil(center*.018)));
+                int i=center;
+                for (int k=center-span;k<=center+span;++k)
+                    if (std::norm(bins[k])>std::norm(bins[i])) i=k;
+                if (std::norm(bins[i])<=std::max(std::norm(bins[i-1]),std::norm(bins[i+1]))) continue;
+                auto [low,energy]=line(i);
+                if (energy<.06 || power+energy<.72 || std::abs(low*h/(hz*(h-1))-1)>.016) continue;
+                double offset=low*h/(hz*(h-1))-1;
+                third=h;
+                result.detune=offset>.004 ? 1 : offset<-.004 ? -1 : 0;
+                hz=(hz/h+low/(h-1))*.5;
+                power+=energy;
+                break;
+            }
+        }
+        // Attack noise can spread the peak over adjacent bins. Allow a
+        // weaker onset only when the same line dominates the later loop.
+        double minimum=start==first ? .60 : .75;
+        // A bell can distribute most of its energy across several
+        // slightly stretched partials. Count their full bands, not just
+        // the exact harmonics, but require a strong fundamental and at
+        // least two distinct overtone bands in each weak window.
+        Spectrum bands{};
+        bool stretched=!third && power<minimum;
+        if (stretched) {
+            if (power<.35 || hz<300) return {};
+            for (int i=1;i<size/2;++i) {
+                double ratio=i*32000./(size*hz);
+                int h=int(std::round(ratio));
+                if (h>=1 && h<=6 && std::abs(ratio-h)<.04*h)
+                    bands[h-1]+=std::norm(bins[i])/total;
+            }
+            power=std::accumulate(bands.begin(),bands.end(),0.);
+            if (power<.80 || std::count_if(bands.begin()+1,bands.end(),
+                                          [](double e){return e>.035;})<2) return {};
+            for (auto& v:bands) v=std::sqrt(v);
+        }
+        if (result.root && std::abs(hz/result.root-1)>.01) return {};
+        if (result.root && result.third!=third) return {};
+        result.third=third;
+        result.root=hz;
+        result.confidence=power;
+        // Shorter windows tolerate the difference between equal temperament
+        // and exact integer ratios without losing the quieter note.
+        int len=third ? 1024 : size;
+        Samples window(x.begin()+start,x.begin()+start+len);
+        result.spectrum=stretched ? bands : project(window,result.root);
+    }
+    normalize(result.spectrum);
+    return result;
 }
 
 // A high sampled note can have only 6-10 samples per cycle. Slight
@@ -235,7 +320,7 @@ void fitPairs(Wave& w, bool halfRate) {
 
 bool needsLowOctave(const Song& song,int id) {
     const auto& w=song.waves[id];
-    if ((w.kind!="tone" && w.kind!="slap" && w.kind!="guitar") || !w.looped) return false;
+    if (!w.looped || w.pitchTrust<.5) return false;
     int low=16384,high=0;
     for (const auto& track:song.tracks) for (const auto& note:track) {
         if (note.wave!=id) continue;
@@ -309,7 +394,13 @@ bool fitGuitar(Song& song,int id) {
     w.root=w.guitarRoot;
     if (std::abs(bias)<.3 && aligned*5>=w.count*4) w.root*=std::exp2(-bias/12);
     w.kind="guitar";
-    auto& p=w.patch;
+    w.patch=guitarPatch();
+    return true;
+}
+} // anonymous
+
+Patch guitarPatch() {
+    Patch p;
     // LEO_A @17 NOISY!!, serial OP1 -> OP2 -> OP3 -> OP4.
     // The opening y48,113 sets OP1 to DT=7, MUL=1.
     p.algorithm=0; p.feedback=5;
@@ -317,26 +408,27 @@ bool fitGuitar(Song& song,int id) {
     p.op[2]={1,25,31,31,6,0,0};
     p.op[1]={1,21,31,31,4,8,0};
     p.op[3]={1,0,31,31,0,8,0};
-    return true;
+    return p;
 }
 
-void fitSlap(Wave& w) {
+Patch slapPatch(int harmonic) {
+    Patch p;
     // Serial bass inspired by YAG01 @6. In algorithm 0 the signal path is
     // M1 -> C1 -> M2 -> C2, unlike the OPM's physical register order.
     // C1's key scaling lets the upper partials settle faster on high notes.
-    w.kind="slap";
-    w.patch.keyShift=12;
-    w.patch.algorithm=0;
-    w.patch.feedback=7;
-    auto& o=w.patch.op;
-    int edge=std::clamp((w.strikeHarmonic-30)/16,0,2);
+    p.keyShift=12;
+    p.algorithm=0;
+    p.feedback=7;
+    auto& o=p.op;
+    int edge=std::clamp((harmonic-30)/16,0,2);
     o[0]={0,32,31,4,4,4,1,0,0,1};
     o[2]={8,30-edge,31,12,1,13,8,6,0,3};
     o[1]={0,22,31,8,0,13,8,5,0,1};
     o[3]={0,4,31,8,0,10,8};
-    w.patch.trim=0;
+    return p;
 }
 
+namespace {
 void cymbal(Wave& w,double duration,double pitch) {
     auto& o=w.patch.op;
     // Drum pitch controls spectral colour, not the pitch of a melody.
@@ -366,9 +458,12 @@ void cymbal(Wave& w,double duration,double pitch) {
         o[3]={11,0,31,closed ? 16 : duration<300 ? 12:9,0,release,4,7,3};
     }
 }
-void percussion(Wave& w, double duration) {
-    auto& o=w.patch.op;
-    if (w.kind=="kick") {
+} // anonymous
+
+Patch percussionPatch(const Wave& w,bool kick,double duration) {
+    Patch patch;
+    auto& o=patch.op;
+    if (kick) {
         o[0]={1,31,31,19,0,14,9};
         o[1]={5,20,31,24,0,14,10,0,2};
         o[2]={1,0};
@@ -376,7 +471,7 @@ void percussion(Wave& w, double duration) {
     } else {
         double color=std::clamp(w.brightness+.35*(w.onset-w.brightness),.1,2.);
         int high=int(std::round(3+4*color));
-        w.patch.feedback=7;
+        patch.feedback=7;
         o[0]={high,int(std::round(14-3*color)),31,12,0,14,2,0,2};
         o[1]={3,int(std::round(29-8*color)),31,16,0,14,4,0,1};
         o[2]={3,6,31,0,0,14,0,0,3};
@@ -391,7 +486,58 @@ void percussion(Wave& w, double duration) {
         o[i].sl=4;
         o[i].sustain=std::max(dr-6,1);
     }
+    return patch;
 }
+
+namespace {
+// Only track resolved, narrow lines. Broad noise and leakage from a
+// nearby harmonic should not turn every pluck into a metallic instrument.
+Partial strongestPartial(const Samples& x,int start,double root) {
+    constexpr int size=2048;
+    if (start+size>int(x.size()) || root*size/32000<8) return {};
+    std::array<std::complex<double>,size> bins;
+    for (int i=0;i<size;++i)
+        bins[i]=x[start+i]*(.5-.5*std::cos(2*pi*i/(size-1)));
+    fft(bins.data(),size);
+    double total=0;
+    for (int i=1;i<size/2;++i) total+=std::norm(bins[i]);
+    if (total<1) return {};
+    Partial best;
+    for (int i=2;i<size/2-1;++i) {
+        double l=std::abs(bins[i-1]), c=std::abs(bins[i]), r=std::abs(bins[i+1]);
+        if (c<=l || c<r) continue;
+        double power=l*l+c*c+r*r;
+        if (power<.015*total || c*c<.45*power) continue;
+        double ratio=(i+2*(r-l)/(l+2*c+r))*32000/(size*root);
+        double distance=std::abs(ratio-std::round(ratio));
+        if (ratio<1.25 || ratio>harmonics || distance<std::max({.095,ratio*.012,2*32000./(size*root)})) continue;
+        if (power>total*best.amplitude*best.amplitude)
+            best={ratio,std::sqrt(power/total)};
+    }
+    return best;
+}
+
+// Even a very bright snare can have a clear drum resonance below
+// the wire noise. Require it in two windows, not just an impact click.
+bool snareBody(const Samples& x,int first) {
+    constexpr int size=1024;
+    if (first+2*size>int(x.size())) return false;
+    for (int at:{first,first+size}) {
+        std::array<std::complex<double>,size> bins;
+        for (int i=0;i<size;++i)
+            bins[i]=x[at+i]*(.5-.5*std::cos(2*pi*i/(size-1)));
+        fft(bins.data(),size);
+        double total=0,body=0;
+        for (int i=1;i<size/2;++i) {
+            double power=std::norm(bins[i]);
+            total+=power;
+            if (i>=5 && i<=22) body+=power;
+        }
+        if (total<1 || body<total*(at==first ? .09 : .06)) return false;
+    }
+    return true;
+}
+
 double lowEnergy(const Samples& in, int begin, int len) {
     len=std::min(len,int(in.size())-begin);
     if (len<32) return 0;
@@ -442,6 +588,16 @@ Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise) {
         double value=s.confidence + (w.looped ? .025:0);
         if (value>score) {body=s; score=value;}
     }
+    if (w.looped && body.confidence<.48) {
+        Frame tone=dominantLoopTone(x,first);
+        if (tone.root) {
+            body.third=tone.third;
+            w.thirdDetune=tone.third*tone.detune;
+            body.root=tone.root;
+            body.confidence=tone.confidence;
+            body.spectrum=tone.spectrum;
+        }
+    }
     w.root=body.root;
     w.periodicity=body.confidence;
     w.brightness=body.brightness;
@@ -478,7 +634,7 @@ Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise) {
         // its energy lies on even harmonics, represent the shorter cycle.
         double even=0;
         for (int j=1;j<harmonics;j+=2) even+=w.spectrum[j]*w.spectrum[j];
-        if (even>.93 && w.root<250) {
+        if (even>.93 && w.root<250 && !body.third) {
             w.root*=2;
             w.spectrum.fill(0);
             for (int j=1;j<harmonics;j+=2) w.spectrum[j/2]=body.spectrum[j];
@@ -495,7 +651,43 @@ Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise) {
         // lower drum body in the first 32 ms before it decays.
         double low=lowEnergy(x,first,4096);
         bool hasBody=hi<1.3 && (low>=.20 || (low>=.13 && lowEnergy(x,first,1024)>=.28));
+        if (!hasBody && !w.looped && hi>.87 && hi<1.7 && w.periodicity<.35)
+            hasBody=snareBody(x,first);
         w.kind=hi>.87 && !hasBody ? "metal" : "snare";
+    }
+    // A resolved line can remain precisely pitched even when most of
+    // the energy is noise. Measure its frequency independently of the
+    // percussion label. Keep the lag estimate for multi-partial sounds.
+    double reliable=std::clamp((w.periodicity-.20)/.28,0.,1.);
+    w.pitchTrust=reliable*reliable*(3-2*reliable);
+    if (w.looped && n-first>=8192 && !body.third) {
+        constexpr int size=4096;
+        double frequency=0, support=1;
+        for (int at:{first,n-size}) {
+            std::array<std::complex<double>,size> bins;
+            for (int i=0;i<size;++i)
+                bins[i]=x[at+i]*(.5-.5*std::cos(2*pi*i/(size-1)));
+            fft(bins.data(),size);
+            double total=0;
+            int k=1;
+            for (int i=1;i<size/2;++i) {
+                total+=std::norm(bins[i]);
+                if (std::norm(bins[i])>std::norm(bins[k])) k=i;
+            }
+            if (total<1) {support=0; break;}
+            double l=std::abs(bins[k-1]),c=std::abs(bins[k]),r=std::abs(bins[k+1]);
+            double hz=(k+2*(r-l)/(l+2*c+r))*32000./size;
+            support=std::min(support,std::clamp(((l*l+c*c+r*r)/total-.10)/.17,0.,1.));
+            if (frequency>0) support*=std::clamp((.025-std::abs(hz/frequency-1))/.02,0.,1.);
+            frequency=frequency ? (frequency+hz)*.5 : hz;
+        }
+        // Stable harmonics of a lower note must not replace its root.
+        double agree=w.root>0 ? std::clamp((.06-std::abs(frequency/w.root-1))/.04,0.,1.) : 0;
+        double blend=support*(1-w.pitchTrust*(1-agree));
+        if (blend>0 && frequency>=40 && frequency<5000) {
+            w.root+=blend*(frequency-w.root);
+            w.pitchTrust+=blend*(1-w.pitchTrust);
+        }
     }
     // Evaluate the harmonic grid after correcting doubled loop periods.
     w.guitarRoot=guitarFundamental(x,first,w);
@@ -512,6 +704,8 @@ Wave analyze(const uint8_t* ram, int src, int start, int loop, int noise) {
             if (norm(bins)<body.rms*frame.size()*.012) continue;
             normalize(bins);
             w.stages[i]=bins;
+            if (w.stageRoot==w.root)
+                w.offGrid[i]=strongestPartial(x,at,w.root);
         }
     }
     return w;
@@ -523,15 +717,19 @@ void fit(Song& song,FitMode mode) {
         if (usedAsHit(song,id)) {
             w.kind="hit";
             w.root=w.hit.root;
+            w.pitchTrust=1;
             w.spectrum=w.hit.spectrum;
         } else if (fitGuitar(song,id)) {
-            continue;
+            w.pitchTrust=1;
+            if (mode==FitMode::Legacy) continue;
+            w.patch=Patch{};
         } else if (usedAsVoice(song,id)) {
             // A pitched call needs the measured fundamental for its FM patch.
             w.kind="voice";
-        } else if (w.noise<0 && w.kind=="kick") {
+            w.pitchTrust=1;
+        } else if (mode==FitMode::Legacy && w.noise<0 && w.kind=="kick") {
             if (w.root<45 || w.root>190) w.root=90.;
-        } else if (w.noise<0 && w.kind=="snare") {
+        } else if (mode==FitMode::Legacy && w.noise<0 && w.kind=="snare") {
             w.root=std::clamp(150.+300*w.brightness,160.,420.);
         }
         // A drum often has a tonal resonance as well as a noisy attack.
@@ -547,21 +745,36 @@ void fit(Song& song,FitMode mode) {
             if (high-low<low*.01 && roughness>5)
                 w.kind=w.root<120 ? "kick":"snare";
         }
-        if (w.kind!="tone" && w.kind!="hit" && w.kind!="voice") {
+        std::vector<double> durations,pitches;
+        for (const auto& track:song.tracks) for (const auto& note:track) if (note.wave==id) {
+            durations.push_back(note.points.size()*stepMs);
+            pitches.push_back(note.points[note.points.size()/3].pitch);
+        }
+        double duration=std::max(10.,median(durations));
+        Wave noise;
+        noise.noise=w.noise;
+        noise.root=w.root;
+        noise.brightness=w.brightness;
+        noise.onset=w.onset;
+        cymbal(noise,duration,median(pitches));
+        w.noiseSeed=noise.patch;
+        w.noiseRoot=noise.root;
+        if (w.root<=0) w.root=w.noiseRoot;
+        if (w.kind!="tone" && w.kind!="hit" && w.kind!="voice" && w.kind!="guitar") {
             if (w.kind=="snare" && usedAsCymbal(song,id)) w.kind="metal";
-            std::vector<double> durations,pitches;
-            for (const auto& track:song.tracks) for (const auto& note:track) if (note.wave==id) {
-                durations.push_back(note.points.size()*stepMs);
-                if (w.kind=="metal") pitches.push_back(note.points[note.points.size()/3].pitch);
+            if (mode==FitMode::Legacy) {
+                if (w.kind=="metal") {
+                    w.patch=noise.patch;
+                    w.root=noise.root;
+                } else w.patch=percussionPatch(w,w.kind=="kick",duration);
+                continue;
             }
-            double duration=std::max(10.,median(durations));
-            if (w.kind=="metal") cymbal(w,duration,median(pitches));
-            else percussion(w,duration);
-            continue;
         }
         if (slapBass(song,id)) {
-            fitSlap(w);
-            continue;
+            w.kind="slap";
+            w.patch=slapPatch(w.strikeHarmonic);
+            if (mode==FitMode::Legacy) continue;
+            w.patch=Patch{};
         }
         fitPairs(w,needsLowOctave(song,id));
         std::vector<double> attack, decay;
@@ -613,12 +826,8 @@ void fit(Song& song,FitMode mode) {
     if (mode==FitMode::Legacy) return;
     // Each worker owns a separate YM2151. No emulator state is shared
     // with the player or the other voices.
-    std::vector<int> jobs;
-    for (int i=0;i<int(song.waves.size());++i) {
-        const auto& kind=song.waves[i].kind;
-        if (kind=="metal" || kind=="tone" || kind=="voice" || kind=="hit" || kind=="slap" || kind=="guitar")
-            jobs.push_back(i);
-    }
+    std::vector<int> jobs(song.waves.size());
+    std::iota(jobs.begin(),jobs.end(),0);
     std::atomic<size_t> next{0};
     auto work=[&] {
         for (;;) {
@@ -643,13 +852,13 @@ std::string report(const Song& song) {
     std::ostringstream s;
     s<<"patch,srcn,start_address,looped,noise_rate,notes,type,root_hz,periodicity,brightness,onset,spectral_cosine,attack,decay,sl,route,pdx_slot,pdx_slots,pdx_file,algorithm,feedback,auditions,reference_score,fit_score,key_shift";
     for (int alg=0;alg<8;++alg) s<<",alg"<<alg<<"_score";
-    s<<'\n';
+    s<<",harmonic_weight\n";
     s<<std::fixed<<std::setprecision(4);
     for (size_t i=0;i<song.waves.size();++i) {
         auto& w=song.waves[i];
         auto& c=w.patch.mainCarrier();
         auto type=w.route.rfind("PCM-",0)==0 && w.route!="PCM-manual" && w.route!="PCM-added"
-            ? w.route.substr(4) : w.kind;
+            ? w.route.substr(4) : w.fmType();
         s<<i<<','<<w.src<<','<<w.start<<','<<w.looped<<','<<w.noise<<','<<w.count<<','
          <<type<<','<<w.root<<','<<w.periodicity<<','<<w.brightness<<','<<w.onset<<','
          <<w.match<<','<<c.attack<<','<<c.decay<<','<<c.sl<<','<<w.route<<',';
@@ -663,6 +872,8 @@ std::string report(const Song& song) {
             s<<',';
             if (w.auditions) s<<score;
         }
+        s<<',';
+        if (w.auditions) s<<w.harmonicWeight;
         s<<'\n';
     }
     return s.str();

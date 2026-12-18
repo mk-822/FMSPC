@@ -21,7 +21,7 @@ class ConversionCache(context: Context) {
     private fun keyFor(spcBytes: ByteArray, pcmMode: PcmMode): String {
         val md = MessageDigest.getInstance("SHA-256")
         // Invalidate cached tracks when shared pitch and timbre detection changes.
-        md.update("opm-fit-1.9.0".toByteArray())
+        md.update("opm-fit-1.10.0".toByteArray())
         md.update(spcBytes)
         md.update(pcmMode.nativeValue.toByte())
         return md.digest().joinToString("") { "%02x".format(it) }.take(32)
