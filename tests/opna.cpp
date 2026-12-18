@@ -256,6 +256,64 @@ int main() {
         for (int i=0;i<6;++i) assert(st.track[i].key_on);
         for (int i=6;i<9;++i) assert(!st.track[i].key_on);
     }
+    // The first tom overlaps a six-note chord. A different gate or a
+    // falling pitch inside each hit alone must not trigger FM layering.
+    for (int mode=0;mode<4;++mode) {
+        fm::Song song;
+        song.duration=1500;
+        for (int ch=0;ch<6;++ch) add(song,ch,0,"FM");
+        add(song,6,0,"PCM-tom");
+        auto& hits=song.tracks[6];
+        song.waves[6].root=160;
+        auto hit=hits[0];
+        hit.start=300;
+        hit.points.resize(110);
+        hits.push_back(hit);
+        hit.start=500;
+        hits.push_back(hit);
+        if (mode==0) {
+            for (auto& n:hits) for (size_t i=0;i<n.points.size();++i)
+                n.points[i].pitch=4096-std::min(int(i)*14,1000);
+        } else {
+            for (auto& p:hits.back().points) p.pitch=mode==1 ? 4070:3072;
+            if (mode==2) {
+                auto other=song.waves.back();
+                song.waves.push_back(other);
+                hits.back().wave=7;
+            }
+        }
+        player::Opna op(std::move(song),raw);
+        op.seek(50);
+        auto st=op.state();
+        assert(st.track[14].key_on);
+        for (int i=0;i<6;++i) assert(st.track[i].key_on && st.track[i].voice<6);
+        for (int i=6;i<9;++i) assert(!st.track[i].key_on);
+        op.seek(650);
+        st=op.state();
+        assert(st.track[14].key_on && bool(st.track[0].key_on)==(mode==3));
+        op.seek(1050);
+        auto last=op.state();
+        assert(last.track[14].key_on && bool(last.track[0].key_on)==(mode==3));
+        if (mode==3) assert(last.track[0].note<st.track[0].note);
+        op.seek(1180);
+        assert(!op.state().track[0].key_on && op.state().track[14].key_on);
+    }
+    // A free lane at the attack must remain available to the next melody.
+    {
+        fm::Song s;
+        s.duration=1000;
+        for (int ch=0;ch<6;++ch) add(s,ch,30,"FM");
+        add(s,6,0,"PCM-tom");
+        auto n=s.tracks[6].front();
+        n.start=300;
+        for (auto& p:n.points) p.pitch=3072;
+        s.tracks[6].push_back(n);
+        player::Opna op(std::move(s),raw);
+        op.seek(20);
+        assert(op.state().track[0].key_on && op.state().track[0].voice==6);
+        op.seek(72);
+        for (int i=0;i<6;++i) assert(op.state().track[i].key_on && op.state().track[i].voice<6);
+    }
     // All six hardware voices, independent of Delta-T.
     for (int i=0;i<6;++i) {
         fm::Song s;

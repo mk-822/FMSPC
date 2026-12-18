@@ -99,6 +99,7 @@ struct Event {
     int start,end;
     double peak,fit;
     int rank,track;
+    bool tomBody=false;
 };
 using Lane=std::vector<Event>;
 }
@@ -226,6 +227,65 @@ struct Opna::Impl : ymfm::ymfm_interface {
             done[id]=true;
             adaptNoise(song.waves[id],keys[id]);
         }
+        layerToms();
+    }
+
+    void layerToms() {
+        const auto& toms=lanes[drums+4];
+        if (toms.size()<2) return;
+        // Compare strikes of the same sample at a fixed age. A pitch dive
+        // within a single strike (even with different gates) is not a fill.
+        struct Range { int low=16384,high=0; };
+        std::vector<Range> pitch(song.waves.size());
+        constexpr int probe=12/fm::stepMs;
+        for (auto& hit:toms) {
+            if (hit.end-hit.start<=probe) continue;
+            int p=hit.note->points[probe].pitch;
+            if (!p) continue;
+            auto& r=pitch[hit.note->wave];
+            r.low=std::min(r.low,p);
+            r.high=std::max(r.high,p);
+        }
+        // Only use gaps left by the final FM assignment. The rhythm lane
+        // already cuts each hit off at the next one, so layers cannot overlap.
+        std::array<Lane,ssg> layers;
+        for (auto hit:toms) {
+            auto& r=pitch[hit.note->wave];
+            if (r.high<r.low*std::exp2(.8/12.) || song.waves[hit.note->wave].root<=0) continue;
+            int limit=std::min(hit.end,hit.start+160/fm::stepMs);
+            int best=-1,end=hit.start;
+            for (int ch=0;ch<ssg;++ch) {
+                auto& lane=lanes[ch];
+                auto next=std::lower_bound(lane.begin(),lane.end(),hit.start,
+                    [](const Event& e,int t){return e.end<=t;});
+                int until=next==lane.end() ? limit:std::min(limit,next->start);
+                if (until>end) { best=ch; end=until; }
+                if (end==limit) break;
+            }
+            if (end-hit.start<32/fm::stepMs) continue;
+            hit.end=end;
+            hit.tomBody=true;
+            layers[best].push_back(hit);
+        }
+        for (int ch=0;ch<ssg;++ch) if (!layers[ch].empty()) {
+            auto& lane=lanes[ch];
+            auto old=lane.size();
+            lane.insert(lane.end(),layers[ch].begin(),layers[ch].end());
+            std::inplace_merge(lane.begin(),lane.begin()+old,lane.end(),
+                [](const Event& a,const Event& b){return a.start<b.start;});
+        }
+    }
+
+    static const fm::Patch& tomPatch() {
+        // Single sine carrier. The built-in rhythm already supplies the attack.
+        static const auto body=[] {
+            fm::Patch p;
+            p.algorithm=7;
+            for (int i=0;i<3;++i) p.op[i].level=127;
+            p.op[3].release=15;
+            return p;
+        }();
+        return body;
     }
 
     // A seventh copy of the same soft FM patch stands out distinctly
@@ -548,18 +608,29 @@ struct Opna::Impl : ymfm::ymfm_interface {
     void control(int ch,const Event& e,int step,bool onset) {
         const auto& note=*e.note;
         const auto& w=song.waves[note.wave];
-        const auto& patch=w.patch;
+        const auto& patch=e.tomBody ? tomPatch():w.patch;
         int j=step-note.start;
         auto point=note.points[j];
         double hz=std::max(1.,w.root*point.pitch/4096.);
         if (ch>=ssg && ch<adpcm && !noiseDrum(w)) hz*=multiples[note.wave];
-        hz=w.playbackHz(hz);
+        if (e.tomBody) {
+            // Follow the SPC pitch curve, adding a small falling transient
+            // only when the source has no appreciable downward bend.
+            int tail=note.points[std::min(size_t(20),note.points.size()-1)].pitch;
+            if (tail>=note.points.front().pitch*.97)
+                hz*=std::exp2(.18*std::exp(-j*fm::stepMs/15.));
+        } else hz=w.playbackHz(hz);
         int pan=(point.pan&1 ? 128:0)|(point.pan&2 ? 64:0);
         int lo=std::max(0,j-3),hi=std::min(int(note.points.size()),j+4);
         double sum=0;
         for (int i=lo;i<hi;++i) sum+=note.fmPower(i);
         double fade=song.fade ? std::clamp(double(song.duration-step*fm::stepMs)/song.fade,0.,1.):1.;
         double rms=std::sqrt(sum/(hi-lo))*gain*fade;
+        if (e.tomBody) {
+            double age=j*fm::stepMs;
+            double release=std::min(1.,(e.end-step)*fm::stepMs/20.);
+            rms=.62*gain*fade*e.peak*std::exp(-age/78.)*release;
+        }
         if (point.pan!=3) rms*=1.414;
         auto& t=view.track[ch];
         t.note=t.last_note=std::clamp(int(std::round(fm::midi(hz)-fm::mdxZero)),0,95);
