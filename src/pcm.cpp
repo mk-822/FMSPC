@@ -181,8 +181,8 @@ struct Adpcm {
 void put32(Bytes& data,int at,size_t v) {
     for (int j=0;j<4;++j) data[at+j]=uint8_t(v>>(24-8*j));
 }
-void writeSample(Song& s,const Example& x) {
-    auto data=resample(x.audio);
+void writeSample(Song& s,const std::vector<short>& audio) {
+    auto data=resample(audio);
     double peak=1;
     for (double v:data) peak=std::max(peak,std::abs(v));
     // Even byte lengths are also accepted by PDX loaders that inspect PCM16.
@@ -232,7 +232,14 @@ bool usedAsCymbal(const Song& song,int id) {
 }
 
 void preparePcm(Song& song,const Bytes& b,const Options& opt,IsolatedSamples* raw) {
-    if (raw) raw->clear();
+    IsolatedSamples local;
+    auto& samples=raw ? *raw:local;
+    capturePcm(song,b,opt,samples);
+    encodePdx(song,samples);
+}
+
+void capturePcm(Song& song,const Bytes& b,const Options& opt,IsolatedSamples& raw) {
+    raw.clear();
     if (opt.bankOnly || opt.pcm==PcmMode::Off) return;
     struct Selection {
         int id;
@@ -294,9 +301,14 @@ void preparePcm(Song& song,const Bytes& b,const Options& opt,IsolatedSamples* ra
         return;
     }
     capture(b,examples);
-    song.pdx.resize(groupSize*8,0);
-    for (auto& x:examples) writeSample(song,x);
-    if (raw) for (auto& x:examples) raw->push_back(std::move(x.audio));
+    for (auto& x:examples) raw.push_back(std::move(x.audio));
+}
+
+void encodePdx(Song& song,const IsolatedSamples& raw) {
+    if (raw.empty()) return;
+    song.pdx.assign(groupSize*8,0);
+    song.slotRms.clear();
+    for (auto& x:raw) writeSample(song,x);
     // Short ASCII names work with legacy Shift-JIS MDX readers, even for
     // Japanese input paths. Identical PDX contents may share a bank.
     uint32_t hash=2166136261u;

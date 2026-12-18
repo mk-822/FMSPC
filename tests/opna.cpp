@@ -1,9 +1,26 @@
 // Build together with player/opna.cpp and ymfm_{opn,ssg,adpcm}.cpp.
 #include "opna.hpp"
 #include <cassert>
+#include <ymfm_opn.h>
 #include <cstdio>
 
 namespace {
+// Decode the exported register stream on a fresh chip without access
+// to the player's bank. Detect missing upload, address and port writes.
+struct Replay : ymfm::ymfm_interface {
+    fm::Bytes ram;
+    int reads=0;
+    void ymfm_external_write(ymfm::access_class type,uint32_t addr,uint8_t v) override {
+        assert(type==ymfm::ACCESS_ADPCM_B && addr==ram.size());
+        ram.push_back(v);
+    }
+    uint8_t ymfm_external_read(ymfm::access_class type,uint32_t addr) override {
+        if (type!=ymfm::ACCESS_ADPCM_B) return 0;
+        ++reads;
+        return ram.at(addr);
+    }
+};
+
 void add(fm::Song& s,int ch,int start,const std::string& route,bool square=false) {
     fm::Wave w;
     w.root=440;
@@ -239,20 +256,86 @@ int main() {
         for (int i=0;i<6;++i) assert(st.track[i].key_on);
         for (int i=6;i<9;++i) assert(!st.track[i].key_on);
     }
+    // All six hardware voices, independent of Delta-T.
+    for (int i=0;i<6;++i) {
+        fm::Song s;
+        s.duration=500;
+        const char* routes[]={"PCM-kick","PCM-snare","FM","FM","PCM-tom","PCM-snare"};
+        add(s,0,0,routes[i]);
+        auto& w=s.waves[0];
+        w.brightness=1;
+        if (i==2 || i==3) { w.kind="metal"; w.harmonicWeight=.01; }
+        if (i==3 || i==5) s.tracks[0][0].points.resize(30);
+        player::Opna op(std::move(s),raw);
+        short block[3528]{};
+        op.render(block,1764);
+        auto st=op.state();
+        assert(st.tracks==16 && st.track[10+i].key_on && !st.track[9].key_on);
+        double power=0;
+        for (short x:block) power+=double(x)*x;
+        std::fprintf(stderr,"drum %d rms %.1f\n",i,std::sqrt(power/3528));
+        assert(power>3528*10000);
+    }
     fm::Song s;
-    s.duration=700;
+    s.duration=701;
     add(s,0,0,"PCM-kick");
     add(s,1,25,"PCM-snare");
     add(s,2,50,"PCM-voice?");
     add(s,3,50,"PCM-kick");
+    add(s,4,0,"PCM-hit");
+    s.tracks[4][0].slot=1;
+    raw.push_back(raw[0]);
+    raw[1].resize(8000);
     player::Opna op(std::move(s),raw);
-    short block[4410]{};
-    for (int id=0;id<3;++id) {
-        op.render(block,2205);
-        auto st=op.state();
-        assert(st.track[9].key_on && st.track[9].voice==id);
+    op.seek(120);
+    auto st=op.state();
+    assert(st.track[9].voice==2 && st.track[10].voice==3 && st.track[11].voice==1);
+    auto b=op.s98();
+    assert(op.state().elapsed_ms==120 && op.s98()==b);
+    assert(std::string(b.begin(),b.begin()+4)=="S983" && b[20]==48 && b[32]==4);
+    Replay replay;
+    ymfm::ym2608 chip(replay);
+    chip.set_fidelity(ymfm::OPN_FIDELITY_MIN);
+    chip.reset();
+    int ms=0, bytes=0, rhythm=0, starts=0, addr=0;
+    int samples=0;
+    double energy=0;
+    auto advance=[&] {
+        while (samples<ms*166400/1000) {
+            ymfm::ym2608::output_data out;
+            chip.generate(&out,1);
+            energy+=double(out.data[0])*out.data[0];
+            ++samples;
+        }
+    };
+    for (size_t i=48;i<b.size();) {
+        int cmd=b.at(i++);
+        if (cmd==253) {assert(i==b.size()); break;}
+        if (cmd==255) {++ms; continue;}
+        if (cmd==254) {
+            ms+=2;
+            for (int shift=0;;shift+=7) {
+                int n=b.at(i++);
+                ms+=(n&127)<<shift;
+                if (n<128) break;
+            }
+            continue;
+        }
+        assert(cmd<=1);
+        int r=cmd*256+b.at(i++);
+        int v=b.at(i++);
+        advance();
+        chip.write(cmd*2,uint8_t(r));
+        chip.write(cmd*2+1,v);
+        if (r==0x108) ++bytes;
+        if (r==0x10 && v<128) rhythm|=v;
+        if (r==0x102) addr=(addr&0xff00)|v;
+        if (r==0x103) addr=(addr&255)|(v<<8);
+        if (r==0x100 && v==0xa0) {
+            assert(addr==(starts==0 ? 8032/4:0));
+            ++starts;
+        }
     }
-    for (int i=0;i<3;++i) assert(op.state().track[i].key_on);
-    op.seek(200);
-    assert(op.state().elapsed_ms==200 && op.state().track[9].voice==2);
+    assert(replay.ram.size()==size_t(bytes) && replay.reads>8000 && energy>1e9);
+    assert(starts==2 && rhythm==3 && bytes==8032+4032 && ms==701+2+bytes/32 && b.back()==253);
 }

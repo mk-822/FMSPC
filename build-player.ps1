@@ -1,4 +1,4 @@
-param([string]$Mdxmini = '.\third_party\mdxmini')
+param([string]$Mdxmini = '.\third_party\mdxmini', [string]$OutputPath = 'FMSPCPlayer.exe')
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -42,11 +42,11 @@ try {
         -I src -I player -I third_party/gme -isystem third_party/ymfm `
         @cppSources @objs `
         -static -s -mwindows -municode `
-        -lwinmm -lcomctl32 -lshell32 -lole32 -lgdi32 -luser32 `
-        -o FMSPCPlayer.exe
+        -lwinmm -lcomdlg32 -lcomctl32 -lshell32 -lole32 -lgdi32 -luser32 `
+        -o $OutputPath
     if ($LASTEXITCODE -ne 0) { throw "g++ link failed ($LASTEXITCODE)" }
 
-    Get-Item FMSPCPlayer.exe
+    Get-Item -LiteralPath $OutputPath
 } finally {
     Pop-Location
 }

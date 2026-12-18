@@ -45,3 +45,12 @@ https://github.com/mk-822/FMSPC
 - AndroidX (`core-ktx`, `lifecycle-runtime-ktx`, `activity-compose`, `documentfile`, `media`) — Apache License 2.0 (Copyright The Android Open Source Project)
 - Jetpack Compose (`compose-bom`, `ui`, `material3`, `material-icons-extended`) — Apache License 2.0 (Copyright The Android Open Source Project)
 - Kotlin standard library & `kotlinx-coroutines-android` — Apache License 2.0 (Copyright JetBrains s.r.o. and Kotlin Programming Language contributors)
+
+### YM2608-compatible rhythm samples (Windows player)
+
+[YM2608 風リズム音源音色データ Ver.2.0](https://packensoft.music.coocan.jp/rpi/pc88/support.htm#rhythm)
+by メモル (Memoru). The author permits distribution and incorporation into free or paid software.
+See [the original notice, converted from Shift JIS to UTF-8](third_party/2608modoki2/2608modoki2.txt).
+The Windows player includes a resampled, trimmed ADPCM-A conversion of the six compatible WAVs.
+To reproduce the bank, extract [2608modoki2.lzh](https://packensoft.music.coocan.jp/rpi/pc98/2608modoki2.lzh)
+and run `python third_party/2608modoki2/encode.py <directory-containing-WAVs>`.

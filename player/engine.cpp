@@ -431,7 +431,7 @@ void PlayerEngine::togglePause() {
             status_ = PlayStatus::Paused;
         } else if (status_ == PlayStatus::Paused) {
             status_ = PlayStatus::Playing;
-        } else if (status_ == PlayStatus::Stopped && !loaded_.parts.empty()) {
+        } else if (status_ == PlayStatus::Stopped && loaded_.ready()) {
             currentPart_ = 0;
             partBaseElapsedMs_ = 0;
             playbackResetRequested_ = true;
@@ -476,7 +476,7 @@ void PlayerEngine::stop() {
 void PlayerEngine::seekToMs(long targetMs) {
     {
         std::lock_guard<std::mutex> lk(stateMtx_);
-        if (loaded_.parts.empty()) return;
+        if (!loaded_.ready()) return;
         if (status_ != PlayStatus::Playing && status_ != PlayStatus::Paused) return;
         long maxMs = loaded_.totalDurationMs > 0 ? loaded_.totalDurationMs : 180000L;
         seekTargetMs_ = std::clamp(targetMs, 0L, std::max(0L, maxMs - 50L));
@@ -537,7 +537,7 @@ bool PlayerEngine::toggleOpna() {
     vis_.opna = preferOpna_;
     // Hand off at the same playhead through the normal audio-thread
     // seek path. Native MDX playback stays on its original driver.
-    if (loaded_.opna && (status_ == PlayStatus::Playing || status_ == PlayStatus::Paused)) {
+    if (loaded_.analysis && (status_ == PlayStatus::Playing || status_ == PlayStatus::Paused)) {
         if (!seekRequested_) seekTargetMs_ = vis_.elapsedMs;
         seekRequested_ = true;
         cv_.notify_all();
@@ -611,6 +611,27 @@ void PlayerEngine::startAsyncLoad(const fs::path& path) {
     std::thread(&PlayerEngine::convertWorker, this, req, path, mode).detach();
 }
 
+std::shared_ptr<const Opna> PlayerEngine::currentOpna(fs::path& path) const {
+    std::lock_guard<std::mutex> lk(stateMtx_);
+    if (!preferOpna_ || !loaded_.opna || status_==PlayStatus::Converting ||
+        status_==PlayStatus::Error) return {};
+    path=loaded_.path;
+    return loaded_.opna;
+}
+
+// Called by the conversion worker initially, then only for a missing
+// mode on the audio thread. The shared SPC analysis stays immutable.
+void PlayerEngine::LoadedSong::generate(bool wantOpna) {
+    auto song=analysis->song;
+    if (wantOpna) {
+        opna=std::make_shared<Opna>(std::move(song),analysis->raw,analysis->rhythm);
+    } else {
+        fm::encodePdx(song,analysis->raw);
+        parts.push_back(fm::encodeDirect(song));
+        pdx=std::move(song.pdx);
+    }
+}
+
 void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode) {
     LoadedSong result;
     result.path = path;
@@ -641,22 +662,26 @@ void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode
             fm::fit(song);
             if (requestId_.load() != reqId || quit_.load()) return;
 
-            fm::IsolatedSamples raw;
-            fm::preparePcm(song, source, opt, &raw);
+            result.analysis=std::make_shared<Analysis>();
+            auto& analysis=*result.analysis;
+            fm::capturePcm(song,source,opt,analysis.raw);
             if (requestId_.load() != reqId || quit_.load()) return;
-
-            result.parts.push_back(fm::encodeDirect(song));
-            if (requestId_.load() != reqId || quit_.load()) return;
+            analysis.rhythm=mode!=fm::PcmMode::Off;
             result.partStartMs.push_back(0);
-            result.pdx = std::move(song.pdx);
             result.totalDurationMs = song.duration;
 
             std::wostringstream sub;
             sub << L"SPC->MDX | " << song.waves.size() << L" voices | "
                 << song.noteCount << L" notes | "
-                << (result.pdx.empty() ? L"FM-8ch" : L"FM+PCM8");
+                << (analysis.raw.empty() ? L"FM-8ch" : L"FM+PCM8");
             result.subtitle = sub.str();
-            result.opna = std::make_unique<Opna>(std::move(song), raw);
+            analysis.song=std::move(song);
+            bool opna;
+            {
+                std::lock_guard<std::mutex> lk(stateMtx_);
+                opna=preferOpna_;
+            }
+            result.generate(opna);
         } else {
             result.isSpc = false;
             auto mdxBytes = readAllBytes(path, 16 * 1024 * 1024);
@@ -703,6 +728,7 @@ void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode
 }
 
 void PlayerEngine::closeCurrentMdx() {
+    useOpna_ = false;
     if (mdx_) {
         mdx_mem_close(mdx_);
         mdx_ = nullptr;
@@ -711,24 +737,22 @@ void PlayerEngine::closeCurrentMdx() {
 
 void PlayerEngine::openPartLocked(int partIdx) {
     closeCurrentMdx();
-    if (partIdx < 0 || partIdx >= static_cast<int>(loaded_.parts.size())) return;
-    const auto& mdxBytes = loaded_.parts[partIdx];
-    const unsigned char* pdxPtr = loaded_.pdx.empty() ? nullptr : loaded_.pdx.data();
-    int pdxLen = static_cast<int>(loaded_.pdx.size());
-
-    // For SPC-converted MDX (linear track without infinite loop), max_loops=1.
-    // For native MDX files, play 2 loops before auto-advancing.
-    int maxLoops = loaded_.isSpc ? 1 : 2;
-    mdx_ = mdx_mem_open(mdxBytes.data(), static_cast<int>(mdxBytes.size()),
-                        pdxPtr, pdxLen, kSampleRate, maxLoops);
-
     useOpna_ = preferOpna_ && loaded_.opna;
-    if (useOpna_) loaded_.opna->seek(0);
-    if (mdx_) {
+    std::wstring mdxTitle;
+    if (useOpna_) {
+        loaded_.opna->seek(0);
+    } else {
+        if (partIdx < 0 || partIdx >= static_cast<int>(loaded_.parts.size())) return;
+        const auto& bytes=loaded_.parts[partIdx];
+        mdx_=mdx_mem_open(bytes.data(),int(bytes.size()),
+                          loaded_.pdx.empty() ? nullptr:loaded_.pdx.data(),
+                          int(loaded_.pdx.size()),kSampleRate,loaded_.isSpc ? 1:2);
+        if (!mdx_) return;
         char rawTitle[1024]{};
-        mdx_mem_get_title(mdx_, rawTitle, sizeof(rawTitle));
-        std::wstring mdxTitle = decodeTitleToWide(rawTitle);
-
+        mdx_mem_get_title(mdx_,rawTitle,sizeof(rawTitle));
+        mdxTitle=decodeTitleToWide(rawTitle);
+    }
+    {
         long durMs = loaded_.totalDurationMs;
         if (!loaded_.isSpc) {
             int sec = mdx_mem_get_length_sec(mdx_);
@@ -742,13 +766,13 @@ void PlayerEngine::openPartLocked(int partIdx) {
         {
             std::lock_guard<std::mutex> vlk(visMtx_);
             vis_.title = resolvedTitle;
-            vis_.subtitle = useOpna_ ? L"YM2608 | FM 6 + SSG 3 + ADPCM 1" : loaded_.subtitle;
+            vis_.subtitle = useOpna_ ? L"YM2608 | FM 6 + SSG 3 + ADPCM 1 + Rhythm 6" : loaded_.subtitle;
             vis_.meter.fill(0);
             vis_.meterPeak.fill(0);
             vis_.filePath = loaded_.path.wstring();
             vis_.totalDurationMs = durMs;
             vis_.partIndex = partIdx;
-            vis_.partCount = static_cast<int>(loaded_.parts.size());
+            vis_.partCount = useOpna_ ? 1 : static_cast<int>(loaded_.parts.size());
             vis_.status = status_;
         }
         {
@@ -902,6 +926,36 @@ void PlayerEngine::audioLoop() {
                 closeCurrentMdx();
                 needResetWave = true;
             }
+            if ((playbackResetRequested_ || seekRequested_) && loaded_.analysis &&
+                (preferOpna_ ? !loaded_.opna : loaded_.parts.empty())) {
+                // Don't block UI operations while auditioning patches. A new
+                // song or another mode click can arrive while unlocked.
+                LoadedSong generated;
+                generated.analysis=loaded_.analysis;
+                bool opna=preferOpna_;
+                lk.unlock();
+                try {
+                    generated.generate(opna);
+                } catch (const std::exception& ex) {
+                    lk.lock();
+                    if (loaded_.analysis!=generated.analysis || preferOpna_!=opna ||
+                        playbackStopRequested_) continue;
+                    playbackResetRequested_=seekRequested_=false;
+                    status_=PlayStatus::Error;
+                    std::lock_guard<std::mutex> vlk(visMtx_);
+                    vis_.status=status_;
+                    vis_.errorText=decodeTitleToWide(ex.what());
+                    continue;
+                }
+                lk.lock();
+                if (loaded_.analysis!=generated.analysis) continue;
+                if (opna) loaded_.opna=std::move(generated.opna);
+                else {
+                    loaded_.parts=std::move(generated.parts);
+                    loaded_.pdx=std::move(generated.pdx);
+                }
+                if (preferOpna_!=opna || playbackStopRequested_) continue;
+            }
             if (playbackResetRequested_) {
                 playbackResetRequested_ = false;
                 seekRequested_ = false;
@@ -921,7 +975,7 @@ void PlayerEngine::audioLoop() {
                                          ? loaded_.partStartMs[targetPart]
                                          : 0;
                 openPartLocked(currentPart_);
-                if (mdx_) {
+                if (useOpna_ || mdx_) {
                     long localMs = std::max(0L, targetMs - partBaseElapsedMs_);
                     MdxPlayerState st{};
                     if (useOpna_) {
@@ -942,7 +996,7 @@ void PlayerEngine::audioLoop() {
                 }
                 needResetWave = true;
             }
-            if (status_ != PlayStatus::Playing || !mdx_) {
+            if (status_ != PlayStatus::Playing || (!useOpna_ && !mdx_)) {
                 if (needResetWave) {
                     lk.unlock();
                     waveOutReset(hwo);
@@ -952,7 +1006,7 @@ void PlayerEngine::audioLoop() {
                 cv_.wait_for(lk, std::chrono::milliseconds(50), [&] {
                     return quit_.load() || playbackResetRequested_ ||
                            playbackStopRequested_ || seekRequested_ ||
-                           (status_ == PlayStatus::Playing && mdx_ != nullptr);
+                           (status_ == PlayStatus::Playing && (useOpna_ || mdx_));
                 });
                 continue;
             }
@@ -979,7 +1033,7 @@ void PlayerEngine::audioLoop() {
         {
             std::lock_guard<std::mutex> lk(stateMtx_);
             if (playbackStopRequested_ || playbackResetRequested_ || seekRequested_ ||
-                status_ != PlayStatus::Playing || !mdx_) {
+                status_ != PlayStatus::Playing || (!useOpna_ && !mdx_)) {
                 continue;
             }
             auto& pcm = bufs[nextBuf];

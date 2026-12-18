@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -307,18 +308,60 @@ void copyTextToClipboard(HWND owner, const std::wstring& text) {
     CloseClipboard();
 }
 
-void showPathContextMenu(HWND owner, int screenX, int screenY, const fs::path& targetPath) {
+void saveS98(HWND owner, const std::shared_ptr<const player::Opna>& opna, fs::path source) {
+    if (!opna) {
+        MessageBoxW(owner,L"OPNA モードで SPC の変換が完了してから保存してください。",L"S98",MB_OK);
+        return;
+    }
+    std::vector<wchar_t> name(32768);
+    auto proposed=source.filename().replace_extension(L".s98").wstring();
+    if (proposed.size()>=name.size()) return;
+    std::copy(proposed.begin(),proposed.end(),name.begin());
+    OPENFILENAMEW dlg{};
+    dlg.lStructSize=sizeof(dlg);
+    dlg.hwndOwner=owner;
+    dlg.lpstrTitle=L"OPNA の演奏を S98 に保存";
+    dlg.lpstrFilter=L"S98 v3 (YM2608)\0*.s98\0\0";
+    dlg.lpstrDefExt=L"s98";
+    dlg.lpstrFile=name.data();
+    dlg.nMaxFile=DWORD(name.size());
+    dlg.Flags=OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+    if (!GetSaveFileNameW(&dlg)) return;
+    fs::path path(name.data());
+    if (toLowerW(path.extension().wstring())!=L".s98") {
+        MessageBoxW(owner,L"拡張子に .s98 を指定してください。",L"S98",MB_ICONWARNING);
+        return;
+    }
+    try {
+        auto stream=opna->s98();
+        std::ofstream file;
+        file.exceptions(std::ios::badbit|std::ios::failbit);
+        file.open(path,std::ios::binary);
+        file.write(reinterpret_cast<const char*>(stream.data()),stream.size());
+        file.close();
+    } catch (const std::exception&) {
+        MessageBoxW(owner,L"S98 ファイルを保存できませんでした。",L"S98",MB_ICONERROR);
+    }
+}
+
+void showPathContextMenu(HWND owner, int screenX, int screenY, const fs::path& targetPath,
+                         player::PlayerEngine& engine) {
     if (targetPath.empty()) return;
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
     AppendMenuW(hMenu, MF_STRING, 1, L"パスをコピー (&C)");
     AppendMenuW(hMenu, MF_STRING, 2, L"エクスプローラーで表示 (&E)");
 
+    fs::path source;
+    auto opna=engine.currentOpna(source);
+    if (opna && source==targetPath)
+        AppendMenuW(hMenu,MF_STRING,3,L"OPNA の演奏を S98 に保存 (&S)\tCtrl+S");
     SetForegroundWindow(owner);
     UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenX, screenY, 0, owner, nullptr);
     DestroyMenu(hMenu);
 
-    if (cmd == 1) {
+    if (cmd == 3) saveS98(owner,opna,source);
+    else if (cmd == 1) {
         copyTextToClipboard(owner, targetPath.wstring());
     } else if (cmd == 2) {
         std::wstring args = L"/select,\"" + targetPath.wstring() + L"\"";
@@ -525,7 +568,7 @@ LRESULT CALLBACK VisPaneProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!targetPath.empty()) {
                 POINT pt{x, y};
                 ClientToScreen(hwnd, &pt);
-                showPathContextMenu(app->mainHwnd, pt.x, pt.y, targetPath);
+                showPathContextMenu(app->mainHwnd, pt.x, pt.y, targetPath, app->engine);
             }
             return 0;
         }
@@ -773,7 +816,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (TreeView_GetItem(app->treeHwnd, &tvi)) {
                             auto* nd = reinterpret_cast<TreeNodeData*>(tvi.lParam);
                             if (nd && !nd->path.empty()) {
-                                showPathContextMenu(hwnd, screenPt.x, screenPt.y, nd->path);
+                                showPathContextMenu(hwnd, screenPt.x, screenPt.y, nd->path, app->engine);
                                 return 1;
                             }
                         }
@@ -928,6 +971,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message==WM_KEYDOWN && msg.wParam=='S' && (GetKeyState(VK_CONTROL)&0x8000)) {
+            if (!(msg.lParam & (1L<<30))) {
+                fs::path source;
+                auto opna=app->engine.currentOpna(source);
+                saveS98(hwnd,opna,source);
+            }
+            continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

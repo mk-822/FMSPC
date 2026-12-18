@@ -299,7 +299,7 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
 
     SelectObject(memDC, fontMed_);
     SetTextColor(memDC, tint(kTextLavender));
-    const wchar_t* subtitle=opna ? L"OPNA  /  YM2608     FM 6 + SSG 3 + ADPCM"
+    const wchar_t* subtitle=opna ? L"YM2608  FM6 SSG3 ADPCM RHY6   Ctrl+S: S98"
         : L"MDXWin-style Player for X68000 / YM2151 + PCM8";
     TextOutW(memDC, 104, 6, subtitle, int(wcslen(subtitle)));
 
@@ -366,7 +366,17 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     SetTextColor(memDC, tint(kTextCyan));
     if (opna) {
         TextOutW(memDC,6,pcmY+3,L"ADPCM",5);
-        RECT br{54,pcmY+3,leftW-6,pcmY+15};
+        int x=leftW/2;
+        static const wchar_t* labels[]={L"BD",L"SD",L"CY",L"HH",L"TM",L"RM"};
+        for (int i=0;i<6;++i) {
+            int w=(leftW-x-4)/6;
+            RECT r{x+w*i,pcmY+1,x+w*(i+1)-2,pcmY+18};
+            bool on=snap.track[10+i].key_on && snap.meter[10+i]>.03f;
+            fillRectSolid(memDC,r,on ? RGB(244,139,38):RGB(48,24,12));
+            SetTextColor(memDC,on ? kBgBlack:tint(kTextDim));
+            DrawTextW(memDC,labels[i],-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        }
+        RECT br{54,pcmY+3,x-5,pcmY+15};
         drawSegmentedBar(memDC,br,snap.meter[9],snap.meterPeak[9],false);
     } else {
         TextOutW(memDC, 6, pcmY + 3, L"PCM8:", 5);
@@ -588,13 +598,14 @@ void MdxVisualizer::render(HDC hdc, const RECT& rc,
     }
 
     // VELOCITY GRAPHICS (16 tracks)
-    const int voices=opna ? 10:16;
+    const int voices=16;
     int velLabelY = specRc.bottom + 4;
     SetTextColor(memDC, tint(kTextLavender));
     TextOutW(memDC, specX, velLabelY, opna ? L"FM 1":L"Tr01", 4);
     if (opna) {
-        TextOutW(memDC, specX + 6*specW/10, velLabelY, L"SSG", 3);
-        TextOutW(memDC, specX + 9*specW/10, velLabelY, L"AD", 2);
+        TextOutW(memDC, specX + 6*specW/16, velLabelY, L"SSG", 3);
+        TextOutW(memDC, specX + 9*specW/16, velLabelY, L"AD", 2);
+        TextOutW(memDC, specX + 10*specW/16, velLabelY, L"RHYTHM", 6);
     } else TextOutW(memDC, specX + specW / 2, velLabelY, L"Tr09", 4);
     RECT vgLblRc{specX + specW - 130, velLabelY, specX + specW, velLabelY + 13};
     if (!opna) DrawTextW(memDC, L"VELOCITY GRAPHICS", -1, &vgLblRc, DT_RIGHT | DT_SINGLELINE);

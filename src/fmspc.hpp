@@ -139,6 +139,8 @@ void searchOpm(Wave&, double hz, bool halfRate, FitMode mode);
 // Windows OPNA playback optionally needs the isolated 32 kHz signals
 // before downsampling and encoding the X68000 PDX.
 using IsolatedSamples = std::vector<std::vector<short>>;
+void capturePcm(Song&, const Bytes&, const Options&, IsolatedSamples&);
+void encodePdx(Song&, const IsolatedSamples&);
 void preparePcm(Song&, const Bytes&, const Options&, IsolatedSamples* raw=nullptr);
 Bytes encodeDirect(const Song&);
 std::vector<Part> encode(const Song&);

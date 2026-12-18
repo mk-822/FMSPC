@@ -123,6 +123,7 @@ public:
     fm::PcmMode getPcmMode() const { return pcmMode_.load(); }
     std::wstring getPcmModeLabel() const;
 
+    std::shared_ptr<const Opna> currentOpna(std::filesystem::path& path) const;
     VisualSnapshot getSnapshot() const;
 
     std::vector<PlaylistEntry> getPlaylist() const;
@@ -130,6 +131,11 @@ public:
     std::filesystem::path getCurrentFolder() const;
 
 private:
+    struct Analysis {
+        fm::Song song;
+        fm::IsolatedSamples raw;
+        bool rhythm=true;
+    };
     struct LoadedSong {
         std::filesystem::path path;
         std::wstring title;
@@ -137,7 +143,10 @@ private:
         std::vector<fm::Bytes> parts;
         std::vector<long> partStartMs;
         fm::Bytes pdx;
-        std::unique_ptr<Opna> opna;
+        std::shared_ptr<Analysis> analysis;
+        std::shared_ptr<Opna> opna;
+        bool ready() const { return analysis || !parts.empty(); }
+        void generate(bool wantOpna);
         long totalDurationMs = 0;
         bool isSpc = true;
     };

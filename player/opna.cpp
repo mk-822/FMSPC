@@ -5,14 +5,31 @@
 #include <map>
 #include <random>
 #include "fft.hpp"
+#include "s98.hpp"
 
 namespace player {
 namespace {
 constexpr int clockHz=7987200, chipRate=clockHz/48, rate=44100;
-constexpr int ssg=6, adpcm=9;
+constexpr int ssg=6, adpcm=9, drums=10, channels=16;
+constexpr uint8_t rhythmBank[]={
+#include "../third_party/2608modoki2/rhythm.inc"
+};
+static_assert(sizeof(rhythmBank)==8192);
+
+// Keep the original pitch on melodic percussion. Only route short, dry
+// snare strokes to the rim and strongly aperiodic metal sounds to HH/TOP.
+int drum(const fm::Wave& w,const fm::Note& note) {
+    int ms=int(note.points.size())*fm::stepMs;
+    if (w.route=="PCM-kick") return 0;
+    if (w.route=="PCM-snare") return ms<=65 && w.brightness>.55 ? 5:1;
+    if (w.route=="PCM-tom") return 4;
+    if (w.kind=="metal" && w.route=="FM" && w.wash()>.65 && w.harmonicWeight>0 && w.harmonicWeight<.15)
+        return ms<145 ? 3:2;
+    return -1;
+}
 int priority(const fm::Wave& w) {
     if (w.route.find("PCM-voice")==0) return 3;
-    if (w.route=="PCM-snare") return 2;
+    if (w.route=="PCM-hit" || w.route=="PCM-snare") return 2;
     if (w.route=="PCM-kick") return 1;
     return 0;
 }
@@ -51,6 +68,7 @@ int squareMultiple(const fm::Wave& w) {
 }
 
 struct Sample {
+    int offset=-1;
     fm::Bytes data;
     double rms=1;
     // Yamaha Delta-T: high nibble first, predictor restarts at every key-on.
@@ -89,11 +107,12 @@ struct Opna::Impl : ymfm::ymfm_interface {
     fm::Song song;
     std::vector<Sample> samples;
     std::vector<int> multiples;
-    std::array<Lane,10> lanes;
-    std::array<size_t,10> index{};
-    std::array<const Event*,10> playing{};
+    std::array<Lane,channels> lanes;
+    std::array<size_t,channels> index{};
+    std::array<const Event*,channels> playing{};
     MdxPlayerState view{};
-    const Sample* memory=nullptr;
+    fm::Bytes bank;
+    S98* log=nullptr;
     ymfm::ym2608 chip;
     int64_t frame=0;
     int nextStep=0,phase=0;
@@ -101,15 +120,17 @@ struct Opna::Impl : ymfm::ymfm_interface {
     std::array<double,3> noiseBias{};
     double gain=1,dc=0;
     uint8_t ymfm_external_read(ymfm::access_class type,uint32_t addr) override {
-        return type==ymfm::ACCESS_ADPCM_B && memory && addr<memory->data.size() ? memory->data[addr] : 0;
+        if (type==ymfm::ACCESS_ADPCM_A && addr<sizeof(rhythmBank)) return rhythmBank[addr];
+        return type==ymfm::ACCESS_ADPCM_B && addr<bank.size() ? bank[addr]:0;
     }
     void reg(int addr,int val) {
+        if (log) { log->write(addr,val); return; }
         int port=addr>=256 ? 2:0;
         chip.write(port,uint8_t(addr));
         chip.write(port+1,uint8_t(val));
     }
 
-    Impl(fm::Song&& s,const fm::IsolatedSamples& raw):song(std::move(s)),samples(raw.size()),chip(*this) {
+    Impl(fm::Song&& s,const fm::IsolatedSamples& raw,bool rhythm):song(std::move(s)),samples(raw.size()),chip(*this) {
         chip.set_fidelity(ymfm::OPN_FIDELITY_MIN);
         for (auto& w:song.waves) multiples.push_back(squareMultiple(w));
         // Give each sample a stable preference based on its register in
@@ -134,7 +155,7 @@ struct Opna::Impl : ymfm::ymfm_interface {
             if (n.points.empty()) continue;
             auto& w=song.waves[n.wave];
             int rank=n.slot>=0 && n.slot<int(raw.size()) && !raw[n.slot].empty() ? priority(w):0;
-            if (rank && samples[n.slot].data.empty()) samples[n.slot].encode(raw[n.slot]);
+
             double power=0,peak=0;
             for (int i=0;i<int(n.points.size());++i) {
                 power+=n.fmPower(i);
@@ -150,7 +171,8 @@ struct Opna::Impl : ymfm::ymfm_interface {
             // whose identity depends on the pitch of its body.
             if (noiseDrum(w) && w.kind=="metal") fit=-.25;
             if (fit>=0) fit=fit*preference[n.wave]-.65*(1-preference[n.wave]);
-            events.push_back({&n,n.start,n.end(),peak,fit,rank,ch});
+            int d=rhythm ? drum(w,n):-1;
+            events.push_back({&n,n.start,n.end(),peak,fit,d>=0 ? 10+d:rank,ch});
         }
         if (!peaks.empty()) {
             std::sort(peaks.rbegin(),peaks.rend());
@@ -161,8 +183,30 @@ struct Opna::Impl : ymfm::ymfm_interface {
             if (a.rank!=b.rank) return a.rank>b.rank;
             return a.fit>b.fit;
         });
+        // Allocate physical RAM once, highest priority first. No sample
+        // swapping at key-on: the same offsets must work in the S98 stream.
+        for (int rank=3;rank>0;--rank) for (auto& e:events) if (e.rank==rank) {
+            int slot=e.note->slot;
+            auto& sample=samples[slot];
+            if (sample.offset!=-1) continue;
+            sample.encode(raw[slot]);
+            if (bank.size()+sample.data.size()>256*1024) { sample.offset=-2; continue; }
+            sample.offset=int(bank.size());
+            bank.insert(bank.end(),sample.data.begin(),sample.data.end());
+        }
         Lane notes;
         for (auto e:events) {
+            if (e.rank>=drums) {
+                auto& lane=lanes[e.rank];
+                if (!lane.empty() && lane.back().start==e.start) {
+                    if (lane.back().peak>=e.peak) continue;
+                    lane.pop_back();
+                }
+                if (!lane.empty()) lane.back().end=std::min(lane.back().end,e.start);
+                lane.push_back(e);
+                continue;
+            }
+            if (e.rank && samples[e.note->slot].offset<0) e.rank=0;
             auto& bus=lanes[adpcm];
             if (e.rank && (bus.empty() || bus.back().end<=e.start)) bus.push_back(e);
             else if (e.rank && e.rank>bus.back().rank) {
@@ -490,7 +534,8 @@ struct Opna::Impl : ymfm::ymfm_interface {
 
     static int key(int ch) { return ch<3 ? ch:ch+1; }
     void release(int ch) {
-        if (ch<ssg) reg(0x28,key(ch));
+        if (ch>=drums) reg(0x10,0x80|(1<<(ch-drums)));
+        else if (ch<ssg) reg(0x28,key(ch));
         else if (ch<adpcm) {
             reg(8+ch-ssg,0);
             noiseBias[ch-ssg]=0;
@@ -523,20 +568,26 @@ struct Opna::Impl : ymfm::ymfm_interface {
         t.voice=note.wave;
         t.volume=std::clamp(int(127*std::sqrt(rms/2600)),0,127);
         t.mml_ptr=j;
-        if (ch==adpcm) {
+        if (ch>=drums) {
+            constexpr double level[]={8273,7151,4465,5291,4321,4409};
+            int d=ch-drums;
+            int volume=std::clamp(int(std::round(31+8*std::log2(std::max(.01,gain*fade*e.peak)/level[d]))),0,31);
+            reg(0x18+d,pan|volume);
+            if (onset) reg(0x10,1<<d);
+        } else if (ch==adpcm) {
+            const auto& sample=samples[note.slot];
             if (onset) {
-                memory=&samples[note.slot];
-                int end=int(memory->data.size()/32)-1;
+                int start=sample.offset/4, end=start+int(sample.data.size()/4)-1;
                 constexpr int delta=int(65536.*32000*144/clockHz+.5);
                 reg(0x100,1);
-                reg(0x101,pan|2);
-                reg(0x102,0); reg(0x103,0);
+                reg(0x101,pan);
+                reg(0x102,start); reg(0x103,start>>8);
                 reg(0x104,end); reg(0x105,end>>8);
                 reg(0x10c,255); reg(0x10d,255);
                 reg(0x109,delta); reg(0x10a,delta>>8);
                 reg(0x100,0xa0);
             }
-            reg(0x10b,std::clamp(int(512*gain*fade*e.peak/memory->rms+.5),0,255));
+            reg(0x10b,std::clamp(int(512*gain*fade*e.peak/sample.rms+.5),0,255));
         } else if (ch>=ssg) {
             int q=ch-ssg;
             if (onset) {
@@ -585,19 +636,19 @@ struct Opna::Impl : ymfm::ymfm_interface {
 
     void tick(int step) {
         bool retrigger=false;
-        for (int i=0;i<10;++i) {
+        for (int i=0;i<channels;++i) {
             if (playing[i] && playing[i]->end<=step) {
                 release(i);
                 retrigger|=i<ssg;
                 playing[i]=nullptr;
             }
         }
-        if (retrigger) {
+        if (retrigger && !log) {
             // Let the FM key-off latch before a same-step key-on.
             ymfm::ym2608::output_data discard[3];
             chip.generate(discard,3);
         }
-        for (int i=0;i<10;++i) {
+        for (int i=0;i<channels;++i) {
             const auto& lane=lanes[i];
             auto& k=index[i];
             while (k<lane.size() && lane[k].end<=step) ++k;
@@ -615,25 +666,47 @@ struct Opna::Impl : ymfm::ymfm_interface {
         reg(6,1); // Fastest shared YM2608 noise clock, independent of pitch.
         reg(7,0x38);
         playing.fill(nullptr);
-        memory=nullptr;
+        reg(0x10,0xbf); reg(0x11,63);
         phase=0; dc=0;
-        view={}; view.tracks=10; view.tempo=235;
+        view={}; view.tracks=channels; view.tempo=235;
         for (auto& t:view.track) t.note=t.last_note=-1;
         int target=std::clamp(ms,0,song.duration);
         int from=std::max(0,target-120);
         // Prime an in-progress ADPCM predictor from its actual attack.
-        for (auto& e:lanes[adpcm]) {
+        for (int i=adpcm;i<channels;++i) for (auto& e:lanes[i]) {
             if (e.start*fm::stepMs>target) break;
             if (e.end*fm::stepMs>target) from=std::min(from,e.start*fm::stepMs);
         }
         nextStep=from/fm::stepMs;
-        for (int i=0;i<10;++i) {
+        for (int i=0;i<channels;++i) {
             auto& lane=lanes[i];
             index[i]=std::lower_bound(lane.begin(),lane.end(),nextStep,
                 [](const Event& e,int time){return e.end<time;})-lane.begin();
         }
         frame=int64_t(nextStep)*fm::stepMs*rate/1000;
         render(nullptr,int(int64_t(target)*rate/1000-frame));
+    }
+
+    // Private playhead for export. Event pointers refer to the immutable
+    // notes owned by the live instance, which stays alive during export.
+    explicit Impl(const Impl& src):samples(src.samples),multiples(src.multiples),
+            lanes(src.lanes),chip(*this),gain(src.gain) {
+        song.duration=src.song.duration;
+        song.fade=src.song.fade;
+        song.waves=src.song.waves;
+    }
+    fm::Bytes dump(const fm::Bytes& ram) {
+        S98 stream(clockHz);
+        log=&stream;
+        seek(0);
+        for (int i=0;i<drums;++i) release(i);
+        stream.upload(ram);
+        for (int ms=0;ms<song.duration;ms+=fm::stepMs) {
+            tick(ms/fm::stepMs);
+            stream.wait(std::min(fm::stepMs,song.duration-ms));
+        }
+        for (int i=0;i<channels;++i) release(i);
+        return stream.finish();
     }
 
     bool render(short* out,int frames) {
@@ -662,8 +735,9 @@ struct Opna::Impl : ymfm::ymfm_interface {
     }
 };
 
-Opna::Opna(fm::Song&& s,const fm::IsolatedSamples& samples)
-    :impl(std::make_unique<Impl>(std::move(s),samples)) { seek(0); }
+Opna::Opna(fm::Song&& s,const fm::IsolatedSamples& samples,bool rhythm)
+    :impl(std::make_unique<Impl>(std::move(s),samples,rhythm)) { seek(0); }
+fm::Bytes Opna::s98() const { return Impl(*impl).dump(impl->bank); }
 Opna::~Opna()=default;
 void Opna::seek(int ms) { impl->seek(ms); }
 bool Opna::render(short* out,int frames) { return impl->render(out,frames); }
