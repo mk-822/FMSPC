@@ -11,8 +11,11 @@ data class PlaylistItem(
     val stem: String,
     val isSpc: Boolean,
     val parentTreeUri: Uri? = null,
-    val relativeFolder: String = ""
-)
+    val relativeFolder: String = "",
+    val memberIndex: Int = -1
+) {
+    val isArchive: Boolean get() = memberIndex < 0 && displayName.endsWith(".rsn", true)
+}
 
 class PlaylistRepository(private val context: Context) {
     private val prefs = context.getSharedPreferences("fmspc_prefs", Context.MODE_PRIVATE)
@@ -50,13 +53,13 @@ class PlaylistRepository(private val context: Context) {
                 collectPlayableFiles(child, treeUri, nextRel, out, maxDepth - 1)
             } else if (child.isFile) {
                 val lower = name.lowercase()
-                if (lower.endsWith(".spc") || lower.endsWith(".mdx")) {
+                if (lower.endsWith(".spc") || lower.endsWith(".mdx") || lower.endsWith(".rsn")) {
                     out.add(
                         PlaylistItem(
                             uri = child.uri,
                             displayName = name,
                             stem = name.substringBeforeLast('.'),
-                            isSpc = lower.endsWith(".spc"),
+                            isSpc = !lower.endsWith(".mdx"),
                             parentTreeUri = dir.uri,
                             relativeFolder = relPath
                         )
@@ -81,15 +84,35 @@ class PlaylistRepository(private val context: Context) {
         )
     }
 
+    // Keep only the most recently played album. Playlist rows do not own PCM data.
+    private var albumUri: Uri? = null
+    private var album: List<RsnTrack> = emptyList()
+
+    @Synchronized
+    internal fun openAlbum(uri: Uri, refresh: Boolean): List<RsnTrack> {
+        if (refresh || albumUri != uri) {
+            albumUri = null
+            album = emptyList()
+            album = Rsn.decode(readBytes(uri, Rsn.MAX_BYTES))
+            albumUri = uri
+        }
+        return album
+    }
+
     fun readBytes(uri: Uri, maxBytes: Int = 16 * 1024 * 1024): ByteArray {
         val input = context.contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("Cannot open file")
         input.use { stream ->
-            val data = stream.readBytes()
-            if (data.isEmpty() || data.size > maxBytes) {
-                throw IllegalStateException("Invalid file size (${data.size} bytes)")
+            val data = java.io.ByteArrayOutputStream()
+            val block = ByteArray(32768)
+            while (true) {
+                val n = stream.read(block)
+                if (n < 0) break
+                check(data.size() + n <= maxBytes) { "File too large" }
+                data.write(block, 0, n)
             }
-            return data
+            check(data.size() > 0) { "Empty file" }
+            return data.toByteArray()
         }
     }
 

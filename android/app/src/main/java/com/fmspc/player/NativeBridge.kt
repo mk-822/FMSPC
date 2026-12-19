@@ -72,6 +72,8 @@ object NativeBridge {
         System.loadLibrary("fmspc_android")
     }
 
+    external fun nativeReadRsn(input: ByteArray, entries: ArrayList<ByteArray>)
+
     external fun nativeConvertAndLoadSpc(
         spcBytes: ByteArray,
         pcmMode: Int,

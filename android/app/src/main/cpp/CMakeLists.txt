@@ -25,6 +25,22 @@ set(MDXMINI_C_SOURCES
     "${FMSPC_ROOT}/player/mdx_mem.c"
 )
 
+# RAR2/3/4 including solid archives. Only the RAR subset of unarr is linked.
+set(U "${FMSPC_ROOT}/third_party/unarr")
+set(unarr_VERSION 1.2.1)
+set(unarr_VERSION_MAJOR 1)
+set(unarr_VERSION_MINOR 2)
+set(unarr_VERSION_PATCH 1)
+configure_file("${U}/unarr.h.in" unarr.h @ONLY)
+add_library(rsn_unarr STATIC
+    ${U}/common/conv.c ${U}/common/crc32.c ${U}/common/stream.c ${U}/common/unarr.c
+    ${U}/lzmasdk/Ppmd7.c ${U}/lzmasdk/Ppmd7aDec.c
+    ${U}/rar/filter-rar.c ${U}/rar/uncompress-rar.c ${U}/rar/huffman-rar.c
+    ${U}/rar/rar.c ${U}/rar/rarvm.c ${U}/rar/parse-rar.c)
+target_include_directories(rsn_unarr PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+target_compile_definitions(rsn_unarr PRIVATE NDEBUG)
+target_compile_options(rsn_unarr PRIVATE -O2 -fwrapv)
+
 set(FMSPC_CPP_SOURCES
     "${FMSPC_ROOT}/src/opm_fit.cpp"
     "${FMSPC_ROOT}/third_party/ymfm/ymfm_opm.cpp"
@@ -37,6 +53,7 @@ set(FMSPC_CPP_SOURCES
     "${FMSPC_ROOT}/third_party/gme/Spc_Cpu.cpp"
     "${FMSPC_ROOT}/third_party/gme/Spc_Dsp.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/android_bridge.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/rsn_bridge.cpp"
 )
 
 add_library(fmspc_android SHARED
@@ -67,6 +84,7 @@ set_source_files_properties(${FMSPC_CPP_SOURCES} PROPERTIES
 find_library(log-lib log)
 
 target_link_libraries(fmspc_android
+    rsn_unarr
     ${log-lib}
     m
 )

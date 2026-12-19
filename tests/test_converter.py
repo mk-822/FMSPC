@@ -203,6 +203,28 @@ class Converter(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout
 
+    @unittest.skipUnless(os.name == "nt", "Windows RSN reader")
+    def test_rsn(self):
+        from rsn import archive, archive5
+        src = self.root / "music"
+        src.mkdir()
+        for writer, name in [(archive, "album.RSN"), (archive5, "曲集.rsn")]:
+            (src / name).write_bytes(b"".join(writer([
+                ("disc/02.SPC", spc(4000)), ("notes.txt", b"ignore"), ("01.spc", spc())
+            ])))
+        self.convert("--fit", "legacy", src)
+        files = list(self.out.rglob("*.mdx"))
+        self.assertEqual(len(files), 4)
+        self.assertFalse(list(src.rglob("*.spc")))
+        lines = (self.out / "FMSPC.m3u8").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(all((self.out / line).is_file() for line in lines[1:]))
+        bad = self.root / "bad.rsn"
+        for data in [b"not RAR", b"".join(archive([("readme", b"text")])),
+                     (src / "album.RSN").read_bytes()[:100]]:
+            bad.write_bytes(data)
+            self.convert(bad, status=1)
+
     def test_sampled_minor_third(self):
         # Two close lines with separate, slightly detuned overtones.
         samples = [sum(a*math.sin(2*math.pi*f*t/32000)

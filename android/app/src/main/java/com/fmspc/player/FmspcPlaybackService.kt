@@ -110,6 +110,7 @@ class FmspcPlaybackService : Service() {
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
     private val requestId = AtomicLong(0L)
+    private val scanId = AtomicLong(0L)
     private val audioRunning = AtomicBoolean(false)
     private val isPaused = AtomicBoolean(false)
     private val isPlayingTrack = AtomicBoolean(false)
@@ -186,12 +187,14 @@ class FmspcPlaybackService : Service() {
     }
 
     fun loadFolder(treeUri: Uri, autoPlayFirst: Boolean = false) {
+        val scan = scanId.incrementAndGet()
         serviceScope.launch {
             _uiState.update { it.copy(isScanning = true, errorText = "") }
             try {
                 repository.saveLastFolderUri(treeUri)
                 val folderName = repository.getFolderDisplayName(treeUri)
                 val items = repository.scanFolderTree(treeUri)
+                if (scanId.get() != scan) return@launch
                 _uiState.update {
                     it.copy(
                         folderName = folderName,
@@ -209,6 +212,7 @@ class FmspcPlaybackService : Service() {
                     playIndex(0)
                 }
             } catch (e: Exception) {
+                if (scanId.get() != scan) return@launch
                 _uiState.update {
                     it.copy(
                         isScanning = false,
@@ -220,9 +224,11 @@ class FmspcPlaybackService : Service() {
     }
 
     fun openSingleFile(uri: Uri) {
+        scanId.incrementAndGet()
         val item = repository.buildItemFromSingleUri(uri) ?: return
         _uiState.update {
             it.copy(
+                isScanning = false,
                 folderName = "Single File",
                 playlist = listOf(item),
                 currentIndex = 0
@@ -234,7 +240,7 @@ class FmspcPlaybackService : Service() {
     fun playIndex(index: Int) {
         val list = _uiState.value.playlist
         if (index !in list.indices) return
-        val item = list[index]
+        val selected = list[index]
         val pcmMode = _uiState.value.pcmMode
         val req = requestId.incrementAndGet()
 
@@ -246,18 +252,40 @@ class FmspcPlaybackService : Service() {
             it.copy(
                 currentIndex = index,
                 status = PlayStatus.CONVERTING,
-                title = item.stem,
-                subtitle = if (item.isSpc) "Converting SPC -> YM2151 MDX..." else "Loading MDX...",
+                title = selected.stem,
+                subtitle = if (selected.isArchive) "Opening RSN..." else if (selected.isSpc) "Converting SPC -> YM2151 MDX..." else "Loading MDX...",
                 errorText = ""
             )
         }
-        updateMediaMetadata(item.stem, if (item.isSpc) "Converting SPC..." else "Loading MDX...", 0L)
+        updateMediaMetadata(selected.stem, if (selected.isSpc) "Converting SPC..." else "Loading MDX...", 0L)
         updateMediaSessionState(PlaybackStateCompat.STATE_BUFFERING, 0L)
         startOrUpdateForeground()
 
         loadJob = serviceScope.launch {
             try {
-                val bytes = repository.readBytes(item.uri)
+                var item = selected
+                val bytes = if (selected.isArchive || selected.memberIndex >= 0) {
+                    val tracks = repository.openAlbum(selected.uri, selected.isArchive)
+                    if (requestId.get() != req) return@launch
+                    if (selected.isArchive) {
+                        val folder = listOf(selected.relativeFolder, selected.displayName)
+                            .filter(String::isNotEmpty).joinToString("/")
+                        val members = tracks.mapIndexed { i, track ->
+                            val name = track.name.replace('\\', '/')
+                            selected.copy(displayName = name, stem = name.substringBeforeLast('.'),
+                                memberIndex = i, relativeFolder = folder)
+                        }
+                        item = members.first()
+                        val expanded = list.take(index) + members + list.drop(index + 1)
+                        _uiState.update { state ->
+                            if (state.playlist !== list || requestId.get() != req) state
+                            else state.copy(playlist = expanded, title = item.stem,
+                                folderName = if (list.size == 1) selected.displayName else state.folderName)
+                        }
+                        if (_uiState.value.playlist !== expanded) return@launch
+                    }
+                    tracks[item.memberIndex].bytes
+                } else repository.readBytes(item.uri)
                 if (requestId.get() != req) return@launch
 
                 if (item.isSpc) {

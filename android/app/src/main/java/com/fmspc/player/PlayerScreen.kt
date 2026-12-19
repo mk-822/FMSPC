@@ -461,7 +461,7 @@ fun PlayerScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (item.isSpc) "SPC" else "MDX",
+                                    text = if (item.isArchive) "RSN" else if (item.isSpc) "SPC" else "MDX",
                                     color = if (item.isSpc) AccentCyan else AccentGreen,
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace,

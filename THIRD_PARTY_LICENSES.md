@@ -54,3 +54,12 @@ See [the original notice, converted from Shift JIS to UTF-8](third_party/2608mod
 The Windows player includes a resampled, trimmed ADPCM-A conversion of the six compatible WAVs.
 To reproduce the bank, extract [2608modoki2.lzh](https://packensoft.music.coocan.jp/rpi/pc98/2608modoki2.lzh)
 and run `python third_party/2608modoki2/encode.py <directory-containing-WAVs>`.
+
+### RSN input
+
+The Android player links the RAR subset of [unarr v1.2.1](https://github.com/selmf/unarr/tree/v1.2.1)
+([LGPL v3](third_party/unarr/COPYING), [credits and public domain components](third_party/unarr/AUTHORS))
+and uses [libarchive-android 1.1.6](https://github.com/zhanghai/libarchive-android/tree/v1.1.6)
+for RAR5. See the [APK notices](android/app/src/main/assets/LICENSES.txt).
+Windows uses the system archive reader where available and can invoke an installed 64-bit
+7-Zip in Program Files for archives the system reader cannot decode. Neither is bundled.

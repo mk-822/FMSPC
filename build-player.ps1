@@ -31,7 +31,7 @@ try {
     $objs += $resObj
 
     $cppSources = @(
-        'src/opm_fit.cpp', 'third_party/ymfm/ymfm_opm.cpp',
+        'src/rsn.cpp', 'src/opm_fit.cpp', 'third_party/ymfm/ymfm_opm.cpp',
         'src/spc.cpp', 'src/timbre.cpp', 'src/hit.cpp', 'src/mdx.cpp', 'src/pcm.cpp',
         'third_party/gme/Snes_Spc.cpp', 'third_party/gme/Spc_Cpu.cpp', 'third_party/gme/Spc_Dsp.cpp',
         'third_party/ymfm/ymfm_opn.cpp', 'third_party/ymfm/ymfm_adpcm.cpp', 'third_party/ymfm/ymfm_ssg.cpp',

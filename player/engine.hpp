@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <future>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -83,6 +84,7 @@ struct PlaylistEntry {
     int durationSec = -1;
     bool metaLoaded = false;
     bool isSpc = true;
+    std::shared_ptr<const fm::Bytes> member;
 };
 
 class PlayerEngine {
@@ -123,7 +125,7 @@ public:
     fm::PcmMode getPcmMode() const { return pcmMode_.load(); }
     std::wstring getPcmModeLabel() const;
 
-    std::shared_ptr<const Opna> currentOpna(std::filesystem::path& path) const;
+    std::shared_ptr<const Opna> currentOpna(std::filesystem::path& path, std::wstring* member=nullptr) const;
     VisualSnapshot getSnapshot() const;
 
     std::vector<PlaylistEntry> getPlaylist() const;
@@ -138,6 +140,7 @@ private:
     };
     struct LoadedSong {
         std::filesystem::path path;
+        std::wstring memberName;
         std::wstring title;
         std::wstring subtitle;
         std::vector<fm::Bytes> parts;
@@ -151,10 +154,10 @@ private:
         bool isSpc = true;
     };
 
-    void startAsyncLoad(const std::filesystem::path& path);
+    void startAsyncLoad(PlaylistEntry item);
     void startMetaScan(uint64_t gen);
     void metaScanWorker(uint64_t gen, std::vector<std::filesystem::path> paths);
-    void convertWorker(uint64_t reqId, std::filesystem::path path, fm::PcmMode mode);
+    void convertWorker(uint64_t reqId, PlaylistEntry item, fm::PcmMode mode);
     void audioLoop();
     void closeCurrentMdx();
     void openPartLocked(int partIdx);
@@ -198,6 +201,7 @@ private:
     std::array<float, 1024> fftRing_{};
     int fftWritePos_ = 0;
 
+    std::vector<std::future<void>> workers_;
     std::thread audioThread_;
 };
 

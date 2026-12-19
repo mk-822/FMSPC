@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "rsn.hpp"
 
 #include <mmsystem.h>
 
@@ -61,12 +62,16 @@ struct QuickMeta {
     int durationSec = -1;
 };
 
-QuickMeta readQuickMeta(const fs::path& path) {
+QuickMeta readQuickMeta(const fs::path& path,const fm::Bytes* data=nullptr) {
     QuickMeta out;
     std::wstring ext = toLowerW(path.extension().wstring());
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream file;
+    std::istringstream member;
+    if (data) member.str(std::string(data->begin(),data->end()));
+    else file.open(path,std::ios::binary|std::ios::ate);
+    std::istream& f=data ? static_cast<std::istream&>(member):static_cast<std::istream&>(file);
     if (!f) return out;
-    auto totalSize = static_cast<size_t>(f.tellg());
+    auto totalSize=data ? data->size():static_cast<size_t>(f.tellg());
 
     if (ext == L".spc") {
         if (totalSize < 0x100) return out;
@@ -269,7 +274,7 @@ std::wstring decodeTitleToWide(const std::string& raw) {
 
 bool isPlayableExtension(const fs::path& p) {
     std::wstring ext = toLowerW(p.extension().wstring());
-    return ext == L".spc" || ext == L".mdx";
+    return ext == L".spc" || ext == L".mdx" || ext == L".rsn";
 }
 
 PlayerEngine::PlayerEngine() {
@@ -287,6 +292,7 @@ PlayerEngine::~PlayerEngine() {
         playbackStopRequested_ = true;
     }
     cv_.notify_all();
+    workers_.clear(); // Finish metadata and archive reads before releasing the engine.
     if (audioThread_.joinable()) audioThread_.join();
     closeCurrentMdx();
 }
@@ -296,12 +302,20 @@ void PlayerEngine::setNotifyWindow(HWND hwnd) {
 }
 
 void PlayerEngine::playFileInFolder(const fs::path& filePath) {
+    if (toLowerW(filePath.extension().wstring())==L".rsn") {
+        PlaylistEntry album;
+        album.path=filePath;
+        album.displayName=filePath.filename().wstring();
+        startAsyncLoad(std::move(album));
+        return;
+    }
+    requestId_.fetch_add(1); // Supersede an in-flight RSN before replacing its playlist.
     fs::path dir = filePath.parent_path();
     std::vector<PlaylistEntry> list;
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
-        if (!isPlayableExtension(entry.path())) continue;
+        if (!isPlayableExtension(entry.path()) || toLowerW(entry.path().extension().wstring())==L".rsn") continue;
         PlaylistEntry item;
         item.path = entry.path();
         item.displayName = entry.path().filename().wstring();
@@ -355,7 +369,7 @@ void PlayerEngine::startMetaScan(uint64_t gen) {
         for (const auto& e : playlist_) paths.push_back(e.path);
     }
     if (paths.empty()) return;
-    std::thread(&PlayerEngine::metaScanWorker, this, gen, std::move(paths)).detach();
+    workers_.push_back(std::async(std::launch::async,&PlayerEngine::metaScanWorker,this,gen,std::move(paths)));
 }
 
 void PlayerEngine::metaScanWorker(uint64_t gen, std::vector<fs::path> paths) {
@@ -384,14 +398,14 @@ void PlayerEngine::metaScanWorker(uint64_t gen, std::vector<fs::path> paths) {
 }
 
 void PlayerEngine::playIndex(int index) {
-    fs::path path;
+    PlaylistEntry item;
     {
         std::lock_guard<std::mutex> lk(playlistMtx_);
         if (index < 0 || index >= static_cast<int>(playlist_.size())) return;
         currentIndex_.store(index);
-        path = playlist_[index].path;
+        item=playlist_[index];
     }
-    startAsyncLoad(path);
+    startAsyncLoad(std::move(item));
 }
 
 void PlayerEngine::playNext(bool wrap) {
@@ -575,10 +589,11 @@ std::vector<PlaylistEntry> PlayerEngine::getPlaylist() const {
 
 fs::path PlayerEngine::getCurrentFolder() const {
     std::lock_guard<std::mutex> lk(playlistMtx_);
-    return currentFolder_;
+    return !playlist_.empty() && playlist_.front().member ? currentFolder_.parent_path():currentFolder_;
 }
 
-void PlayerEngine::startAsyncLoad(const fs::path& path) {
+void PlayerEngine::startAsyncLoad(PlaylistEntry item) {
+    const auto& path=item.path;
     uint64_t req = requestId_.fetch_add(1) + 1;
     fm::PcmMode mode = pcmMode_.load();
 
@@ -591,7 +606,7 @@ void PlayerEngine::startAsyncLoad(const fs::path& path) {
         std::lock_guard<std::mutex> vlk(visMtx_);
         vis_.status = PlayStatus::Converting;
         vis_.nativeMdx = toLowerW(path.extension().wstring()) == L".mdx";
-        vis_.title = path.stem().wstring();
+        vis_.title = fs::path(item.displayName).stem().wstring();
         vis_.subtitle = L"Preparing playback...";
         vis_.errorText.clear();
         vis_.filePath = path.wstring();
@@ -608,14 +623,18 @@ void PlayerEngine::startAsyncLoad(const fs::path& path) {
     cv_.notify_all();
     if (notifyHwnd_) PostMessageW(notifyHwnd_, WM_APP_STATE_CHANGED, 0, 0);
 
-    std::thread(&PlayerEngine::convertWorker, this, req, path, mode).detach();
+    workers_.erase(std::remove_if(workers_.begin(),workers_.end(),[](auto& job) {
+        return job.wait_for(std::chrono::seconds(0))==std::future_status::ready;
+    }),workers_.end());
+    workers_.push_back(std::async(std::launch::async,&PlayerEngine::convertWorker,this,req,std::move(item),mode));
 }
 
-std::shared_ptr<const Opna> PlayerEngine::currentOpna(fs::path& path) const {
+std::shared_ptr<const Opna> PlayerEngine::currentOpna(fs::path& path,std::wstring* member) const {
     std::lock_guard<std::mutex> lk(stateMtx_);
     if (!preferOpna_ || !loaded_.opna || status_==PlayStatus::Converting ||
         status_==PlayStatus::Error) return {};
     path=loaded_.path;
+    if (member) *member=loaded_.memberName;
     return loaded_.opna;
 }
 
@@ -632,15 +651,44 @@ void PlayerEngine::LoadedSong::generate(bool wantOpna) {
     }
 }
 
-void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode) {
+void PlayerEngine::convertWorker(uint64_t reqId, PlaylistEntry item, fm::PcmMode mode) {
+    const auto path=item.path;
     LoadedSong result;
     result.path = path;
     std::wstring ext = toLowerW(path.extension().wstring());
 
     try {
-        if (ext == L".spc") {
+        if (ext==L".rsn" && !item.member) {
+            std::vector<PlaylistEntry> list;
+            for (auto& member:fm::readRsn(path)) {
+                if (requestId_.load()!=reqId || quit_.load()) return;
+                PlaylistEntry track;
+                track.path=path;
+                track.displayName=member.name;
+                track.member=std::move(member.data);
+                auto meta=readQuickMeta(track.displayName,track.member.get());
+                track.title=std::move(meta.title);
+                track.durationSec=meta.durationSec;
+                track.metaLoaded=true;
+                list.push_back(std::move(track));
+            }
+            {
+                std::lock_guard<std::mutex> lk(playlistMtx_);
+                if (requestId_.load()!=reqId || quit_.load()) return;
+                metaGen_.fetch_add(1);
+                currentFolder_=path;
+                playlist_=std::move(list);
+                currentIndex_=0;
+                item=playlist_.front();
+            }
+            if (notifyHwnd_) PostMessageW(notifyHwnd_,WM_APP_STATE_CHANGED,0,0);
+        }
+        if (ext == L".spc" || item.member) {
             result.isSpc = true;
-            auto source = readAllBytes(path, 16 * 1024 * 1024);
+            if (item.member) result.memberName=item.displayName;
+            fm::Bytes file;
+            if (!item.member) file=readAllBytes(path, 16 * 1024 * 1024);
+            const auto& source=item.member ? *item.member:file;
             if (source.size() < 0x10180) {
                 throw std::runtime_error("Invalid SPC file (too small)");
             }
@@ -654,7 +702,7 @@ void PlayerEngine::convertWorker(uint64_t reqId, fs::path path, fm::PcmMode mode
             if (requestId_.load() != reqId || quit_.load()) return;
 
             if (song.title.empty() || song.title == "FMSPC") {
-                result.title = path.stem().wstring();
+                result.title = fs::path(item.displayName).stem().wstring();
             } else {
                 result.title = decodeTitleToWide(song.title);
             }

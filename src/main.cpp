@@ -1,4 +1,5 @@
 #include "fmspc.hpp"
+#include "rsn.hpp"
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -19,7 +20,7 @@
 namespace {
 using namespace fm;
 void usage() {
-    std::cout << R"(FMSPC 1.11.1  |  SNES SPC -> X68000 MDX + PDX / YM2151 OPM
+    std::cout << R"(FMSPC 1.12.0  |  SNES SPC -> X68000 MDX + PDX / YM2151 OPM
 
 使い方  FMSPC [オプション] ファイル.spc ... または フォルダ ...
   -o, --out DIR   出力先を指定（既定は実行ファイル横の output）
@@ -52,7 +53,7 @@ Paths picker() {
     dialog.lStructSize=sizeof(dialog);
     dialog.lpstrFile=buf.data();
     dialog.nMaxFile=DWORD(buf.size());
-    dialog.lpstrFilter=L"SNES SPC (*.spc)\0*.spc\0\0";
+    dialog.lpstrFilter=L"SNES SPC (*.spc;*.rsn)\0*.spc;*.rsn\0\0";
     dialog.lpstrTitle=L"FMSPC  -  変換するSPCを選択（複数選択可）";
     dialog.Flags=OFN_FILEMUSTEXIST|OFN_EXPLORER|OFN_ALLOWMULTISELECT|OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&dialog)) return {};
@@ -111,10 +112,36 @@ struct Run {
     std::set<std::string> used;
     Paths playlist;
     int failed=0, completed=0;
-    void convert(const fs::path& input,const fs::path& name) {
+    void process(const fs::path& input,const fs::path& name) {
+#ifdef _WIN32
+        if (folded(input.extension())==".rsn") {
+            try {
+                if (name.filename()==L"." || name.filename()==L"..")
+                    throw std::runtime_error("Invalid RSN album name");
+                auto album=readRsn(input);
+                int index=0;
+                for (auto& track:album) {
+                    // A numeric prefix also keeps reserved DOS names and
+                    // duplicate member names from colliding on Windows.
+                    std::wostringstream label;
+                    label<<std::setfill(L'0')<<std::setw(3)<<++index<<L" - "<<track.name;
+                    convert(input/track.name,name/fs::path(label.str()).stem(),track.data.get());
+                }
+            } catch (const std::exception& e) {
+                std::cerr<<input.u8string()<<" ... ERROR: "<<e.what()<<'\n';
+                ++failed;
+            }
+            return;
+        }
+#endif
+        convert(input,name);
+    }
+    void convert(const fs::path& input,const fs::path& name,const Bytes* member=nullptr) {
         std::cout<<input.u8string()<<" ... "<<std::flush;
         try {
-            auto source=load(input);
+            Bytes file;
+            if (!member) file=load(input);
+            const auto& source=member ? *member:file;
             auto song=trace(source,opt);
             if (song.title=="FMSPC") {
                 std::string title=input.stem().u8string();
@@ -176,18 +203,24 @@ struct Run {
     }
     int run(const Paths& inputs) {
         for (auto& input:inputs) {
-            if (!fs::is_directory(input)) { convert(input,input.stem()); continue; }
+            if (!fs::is_directory(input)) { process(input,input.stem()); continue; }
             Paths files;
             auto dir=fs::absolute(input).lexically_normal();
             if (dir.filename().empty() && dir!=dir.root_path()) dir=dir.parent_path();
             for (auto& item:fs::recursive_directory_iterator(dir,fs::directory_options::skip_permission_denied))
-                if (item.is_regular_file() && folded(item.path().extension())==".spc")
-                    files.push_back(item.path());
+                if (item.is_regular_file()) {
+                    auto ext=folded(item.path().extension());
+                    if (ext==".spc"
+#ifdef _WIN32
+                        || ext==".rsn"
+#endif
+                    ) files.push_back(item.path());
+                }
             std::sort(files.begin(),files.end());
             if (files.empty()) {std::cerr<<"No SPC files: "<<dir.u8string()<<'\n'; ++failed;}
             for (auto& file:files) {
                 auto rel=file.lexically_relative(dir);
-                convert(file,dir.filename()/rel.parent_path()/rel.stem());
+                process(file,dir.filename()/rel.parent_path()/rel.stem());
             }
         }
         if (playlist.size()>1) {

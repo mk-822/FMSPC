@@ -234,7 +234,7 @@ void populateDirectoryNode(AppState& app, HTREEITEM hParent, TreeNodeData* paren
     for (const auto& f : files) {
         auto* nd = allocNode(app, f, false);
         std::wstring ext = toLowerW(f.extension().wstring());
-        std::wstring icon = (ext == L".spc") ? L"\u266A " : L"\u266B ";
+        std::wstring icon = (ext == L".spc" || ext == L".rsn") ? L"\u266A " : L"\u266B ";
         insertTreeItem(app, hParent, icon + f.filename().wstring(), nd, false);
     }
     SendMessageW(app.treeHwnd, WM_SETREDRAW, TRUE, 0);
@@ -353,14 +353,15 @@ void showPathContextMenu(HWND owner, int screenX, int screenY, const fs::path& t
     AppendMenuW(hMenu, MF_STRING, 2, L"エクスプローラーで表示 (&E)");
 
     fs::path source;
-    auto opna=engine.currentOpna(source);
+    std::wstring member;
+    auto opna=engine.currentOpna(source,&member);
     if (opna && source==targetPath)
         AppendMenuW(hMenu,MF_STRING,3,L"OPNA の演奏を S98 に保存 (&S)\tCtrl+S");
     SetForegroundWindow(owner);
     UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screenX, screenY, 0, owner, nullptr);
     DestroyMenu(hMenu);
 
-    if (cmd == 3) saveS98(owner,opna,source);
+    if (cmd == 3) saveS98(owner,opna,member.empty() ? source:fs::path(member));
     else if (cmd == 1) {
         copyTextToClipboard(owner, targetPath.wstring());
     } else if (cmd == 2) {
@@ -974,7 +975,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         if (msg.message==WM_KEYDOWN && msg.wParam=='S' && (GetKeyState(VK_CONTROL)&0x8000)) {
             if (!(msg.lParam & (1L<<30))) {
                 fs::path source;
-                auto opna=app->engine.currentOpna(source);
+                std::wstring member;
+                auto opna=app->engine.currentOpna(source,&member);
+                if (!member.empty()) source=member;
                 saveS98(hwnd,opna,source);
             }
             continue;

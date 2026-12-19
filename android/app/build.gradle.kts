@@ -12,8 +12,8 @@ android {
         applicationId = "com.fmspc.player"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.10.0"
+        versionCode = 5
+        versionName = "1.12.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -68,6 +68,7 @@ android {
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
     implementation(composeBom)
+    implementation("me.zhanghai.android.libarchive:library:1.1.6")
 
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
