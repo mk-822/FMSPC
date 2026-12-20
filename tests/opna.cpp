@@ -264,6 +264,7 @@ int main() {
         for (int ch=0;ch<6;++ch) add(song,ch,0,"FM");
         add(song,6,0,"PCM-tom");
         auto& hits=song.tracks[6];
+        hits.front().slot=-1; // Test the rhythm + FM fallback.
         song.waves[6].root=160;
         auto hit=hits[0];
         hit.start=300;
@@ -304,6 +305,7 @@ int main() {
         s.duration=1000;
         for (int ch=0;ch<6;++ch) add(s,ch,30,"FM");
         add(s,6,0,"PCM-tom");
+        s.tracks[6].front().slot=-1;
         auto n=s.tracks[6].front();
         n.start=300;
         for (auto& p:n.points) p.pitch=3072;
@@ -314,6 +316,50 @@ int main() {
         op.seek(72);
         for (int i=0;i<6;++i) assert(op.state().track[i].key_on && op.state().track[i].voice<6);
     }
+    // One pitched tom is free, the next overlaps a snare. Both strikes
+    // contribute to pitch detection but only the fallback gets an FM body.
+    {
+        fm::Song song;
+        song.duration=1400;
+        add(song,0,0,"PCM-tom");
+        auto hit=song.tracks[0].front();
+        hit.start=300;
+        for (auto& p:hit.points) p.pitch=3072;
+        song.tracks[0].push_back(hit);
+        add(song,1,310,"PCM-snare");
+        song.tracks[1][0].slot=1;
+        player::Opna op(std::move(song),{raw[0],raw[0]});
+        op.seek(50);
+        auto st=op.state();
+        assert(st.track[9].key_on && st.track[9].voice==0);
+        assert(!st.track[14].key_on && !st.track[0].key_on);
+        op.seek(650);
+        st=op.state();
+        assert(st.track[9].key_on && st.track[9].voice==1);
+        assert(!st.track[11].key_on && st.track[14].key_on && st.track[0].key_on);
+    }
+    // A snare fits before the voice, overlaps the next attack, then
+    // fits again after the voice. It must never double-trigger RHY and ADPCM.
+    for (bool overflow:{false,true}) {
+        fm::Song s;
+        s.duration=1500;
+        add(s,0,0,"PCM-snare");
+        add(s,1,300,"PCM-voice");
+        add(s,2,200,"PCM-snare");
+        add(s,3,550,"PCM-snare");
+        s.tracks[1][0].slot=1;
+        fm::IsolatedSamples data{raw[0],raw[0]};
+        if (overflow) data[0].resize(524288);
+        player::Opna op(std::move(s),data);
+        for (int ms:{100,450,700,1200}) {
+            op.seek(ms);
+            auto st=op.state();
+            bool fallback=overflow || ms==450 || ms==700;
+            assert(bool(st.track[11].key_on)==fallback);
+            assert(bool(st.track[9].key_on)==(!fallback || ms==700));
+            if (st.track[9].key_on) assert(st.track[9].voice==(ms==700 ? 1:ms==100 ? 0:3));
+        }
+    }
     // All six hardware voices, independent of Delta-T.
     for (int i=0;i<6;++i) {
         fm::Song s;
@@ -322,6 +368,7 @@ int main() {
         add(s,0,0,routes[i]);
         auto& w=s.waves[0];
         w.brightness=1;
+        if (i==1 || i==4) s.tracks[0][0].slot=-1; // no sample available
         if (i==2 || i==3) { w.kind="metal"; w.harmonicWeight=.01; }
         if (i==3 || i==5) s.tracks[0][0].points.resize(30);
         player::Opna op(std::move(s),raw);

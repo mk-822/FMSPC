@@ -187,13 +187,7 @@ struct Opna::Impl : ymfm::ymfm_interface {
         // Allocate physical RAM once, highest priority first. No sample
         // swapping at key-on: the same offsets must work in the S98 stream.
         for (int rank=3;rank>0;--rank) for (auto& e:events) if (e.rank==rank) {
-            int slot=e.note->slot;
-            auto& sample=samples[slot];
-            if (sample.offset!=-1) continue;
-            sample.encode(raw[slot]);
-            if (bank.size()+sample.data.size()>256*1024) { sample.offset=-2; continue; }
-            sample.offset=int(bank.size());
-            bank.insert(bank.end(),sample.data.begin(),sample.data.end());
+            reserveSample(e.note->slot,raw);
         }
         Lane notes;
         for (auto e:events) {
@@ -217,6 +211,10 @@ struct Opna::Impl : ymfm::ymfm_interface {
                 notes.push_back(tail);
             } else notes.push_back(e);
         }
+        // Reserve snares before toms, including their tails and bank space.
+        fillDrumGaps(lanes[drums+1],raw);
+        const auto allToms=lanes[drums+4];
+        fillDrumGaps(lanes[drums+4],raw);
         thinChords(notes);
         route(notes);
         // Only audition voices that really use an OPNA FM lane.
@@ -227,18 +225,62 @@ struct Opna::Impl : ymfm::ymfm_interface {
             done[id]=true;
             adaptNoise(song.waves[id],keys[id]);
         }
-        layerToms();
+        layerToms(allToms);
     }
 
-    void layerToms() {
+    bool reserveSample(int slot,const fm::IsolatedSamples& raw) {
+        if (slot<0 || slot>=int(raw.size()) || raw[slot].empty()) return false;
+        auto& sample=samples[slot];
+        if (sample.offset==-1) {
+            sample.encode(raw[slot]);
+            if (bank.size()+sample.data.size()>256*1024) sample.offset=-2;
+            else {
+                sample.offset=int(bank.size());
+                bank.insert(bank.end(),sample.data.begin(),sample.data.end());
+            }
+        }
+        return sample.offset>=0;
+    }
+
+    void fillDrumGaps(Lane& strokes,const fm::IsolatedSamples& raw) {
+        // Voice and orchestra hits already own their RAM and playback slots.
+        // Keep each stroke on one device, including its attack. Rim stays RHY.
+        if (strokes.empty()) return;
+        auto& bus=lanes[adpcm];
+        Lane fallback,extra;
+        auto next=bus.begin();
+        for (const auto& original:strokes) {
+            auto hit=original;
+            while (next!=bus.end() && next->end<=hit.start) ++next;
+            int slot=hit.note->slot;
+            if (slot>=0 && slot<int(raw.size())) {
+                constexpr int frames=32*fm::stepMs;
+                hit.end=std::min(hit.end,hit.start+int((raw[slot].size()+frames-1)/frames));
+            }
+            if (hit.end<=hit.start || (next!=bus.end() && next->start<hit.end) ||
+                !reserveSample(slot,raw)) {
+                fallback.push_back(original);
+            } else {
+                hit.rank=1;
+                extra.push_back(hit);
+            }
+        }
+        strokes.swap(fallback);
+        auto split=bus.size();
+        bus.insert(bus.end(),extra.begin(),extra.end());
+        std::inplace_merge(bus.begin(),bus.begin()+split,bus.end(),
+            [](const Event& a,const Event& b){return a.start<b.start;});
+    }
+
+    void layerToms(const Lane& allToms) {
         const auto& toms=lanes[drums+4];
-        if (toms.size()<2) return;
+        if (toms.empty() || allToms.size()<2) return;
         // Compare strikes of the same sample at a fixed age. A pitch dive
         // within a single strike (even with different gates) is not a fill.
         struct Range { int low=16384,high=0; };
         std::vector<Range> pitch(song.waves.size());
         constexpr int probe=12/fm::stepMs;
-        for (auto& hit:toms) {
+        for (auto& hit:allToms) {
             if (hit.end-hit.start<=probe) continue;
             int p=hit.note->points[probe].pitch;
             if (!p) continue;
